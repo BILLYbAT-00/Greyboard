@@ -1,0 +1,14 @@
+# App bundles, disk images, and debug symbols
+*.app/
+*.dmg
+*.dSYM/
+releases/
+build/
+
+# Pre-patch backups
+*_before-*.swift
+
+# Python / macOS clutter
+__pycache__/
+*.pyc
+.DS_Store
