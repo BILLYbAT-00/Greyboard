@@ -1,9 +1,11 @@
+import Darwin
 import Cocoa
+import LocalAuthentication
+import ImageIO
 import CoreGraphics
 import QuickLookUI
 import QuickLookThumbnailing
 import CryptoKit
-import Carbon.HIToolbox
 
 // ============================================================
 // GREYBOARD — INTERACTION FOUNDATION
@@ -45,83 +47,6 @@ private func greyboardLiveFilePath(
     return path
 }
 
-struct ClipboardRepresentation: Codable {
-    let type: String
-    let fileName: String
-    let byteCount: Int
-    let sha256: String
-}
-
-struct ClipboardItemRecord: Codable {
-    let itemIndex: Int
-    let representations: [ClipboardRepresentation]
-}
-
-struct ClipboardRecord: Codable {
-    let id: String
-    let changeCount: Int
-    let itemCount: Int
-    let items: [ClipboardItemRecord]
-    let capturedAt: Date
-}
-
-struct ClipboardBinEntry: Codable {
-    let id: String
-    let binnedAt: Date
-}
-
-struct ClipboardHistoryEntry: Codable {
-    let id: String
-    let capturedAt: Date
-    let itemCount: Int
-    let representationCount: Int
-    let primaryTypes: [String]
-    var pinned: Bool
-
-    // nil = normal clipboard record
-    // SCREENSHOT = original PNG lives outside Clipboard/
-    var sourceKind: String?
-    var sourcePath: String?
-}
-
-struct DisplayEntry {
-    var history: ClipboardHistoryEntry
-    var preview: String
-    var image: NSImage?
-    var symbol: String
-}
-
-// MARK: - Paths
-
-let greyboardFolder =
-    FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(
-            "Library/Application Support/Greyboard"
-        )
-
-let clipboardFolder =
-    greyboardFolder
-        .appendingPathComponent("Clipboard")
-
-let screenshotFolder =
-    FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(
-            "Documents/GreyboardScreenshots"
-        )
-
-let historyURL =
-    greyboardFolder
-        .appendingPathComponent(
-            "clipboard-history.json"
-        )
-
-let clipboardBinURL =
-    greyboardFolder
-        .appendingPathComponent("clipboard-bin.json")
-
-let clipboardBinRetention: TimeInterval =
-    7 * 24 * 60 * 60
-
 
 var greyboardQuickLookItems: [QLPreviewItem] = []
 
@@ -147,8 +72,10 @@ final class GreyboardWindow:
     QLPreviewPanelDataSource,
     QLPreviewPanelDelegate {
 
+    var allowKeyFocus: Bool = true
+
     override var canBecomeKey: Bool {
-        true
+        allowKeyFocus
     }
 
     override var canBecomeMain: Bool {
@@ -157,10 +84,22 @@ final class GreyboardWindow:
 
     var commandDeleteHandler: (() -> Void)?
     var undoHandler: (() -> Void)?
+    var escapeHandler: (() -> Bool)?
+    var allowSearchFocusHandler: ((NSPoint) -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            allowSearchFocusHandler?(event.locationInWindow)
+        }
+        super.sendEvent(event)
+    }
 
     override func keyDown(
         with event: NSEvent
     ) {
+        if event.keyCode == 53, escapeHandler?() == true {
+            return
+        }
 
         if event.modifierFlags.contains(.command),
            event.keyCode == 51 {
@@ -326,6 +265,11 @@ private func greyboardLog(_ level: String, _ message: String) {
     }
 }
 
+// Lets GreyboardTypecaseModule.swift write to the same private log.
+func greyboardDiagLog(_ level: String, _ message: String) {
+    greyboardLog(level, message)
+}
+
 // A marker file says "running". It is refreshed every 15 seconds and removed
 // on a normal quit. If it is still there at the next start, the last run
 // ended unexpectedly, and the marker holds the last time it was alive.
@@ -474,18 +418,18 @@ private func greyboardEventTapCallback(
     guard keyCode == 38 else {
         return Unmanaged.passUnretained(event)
     }
-    greyboardHotkeyStatus("J pressed, flags=\(event.flags.rawValue)")
 
-    // Command only. No Control, no Option, no Shift.
+    // Command+J (Win+J) only. No Option, Control, or Shift.
     let flags = event.flags
+    let isCmdJ = flags.contains(.maskCommand) && !flags.contains(.maskAlternate)
     guard
-        flags.contains(.maskCommand),
+        isCmdJ,
         !flags.contains(.maskControl),
-        !flags.contains(.maskAlternate),
         !flags.contains(.maskShift)
     else {
         return Unmanaged.passUnretained(event)
     }
+    greyboardHotkeyStatus("Cmd+J triggered")
 
     // Held-down key: swallow repeats so the popover does not flicker.
     let isRepeat =
@@ -533,6 +477,8 @@ final class GreyboardAppDelegate:
     var filteredEntries: [DisplayEntry] = []
 
     var showingPinned = false
+    var greyboardDidPurgeCellsOnHide = false
+    lazy var typecaseManager = GreyboardTypecaseManager(storageFolder: greyboardFolder)
 
     // Clipboard Bin
     var clipboardBin: [ClipboardBinEntry] = []
@@ -635,6 +581,10 @@ final class GreyboardAppDelegate:
     private static var greyboardLastCapsLock = NSEvent.modifierFlags.contains(.capsLock)
     private weak var greyboardStayButtonRef: NSButton?
     private var greyboardAllowForceHide = false
+    private var greyboardSettingsPopupView: NSView?
+    private var greyboardSettingsClickMonitor: Any?
+    private var greyboardSettingsKeyMonitor: Any?
+    private weak var greyboardSettingsStayToggleRef: GreyboardLiquidGlassToggle?
 
     private func greyboardIsStayActive() -> Bool {
         return Self.greyboardStayPinned || NSEvent.modifierFlags.contains(.capsLock)
@@ -643,30 +593,27 @@ final class GreyboardAppDelegate:
     private func greyboardSyncStayButton() {
         let active = greyboardIsStayActive()
         if let btn = greyboardStayButtonRef {
-            btn.title = active ? "Stay ●" : "Stay"
-            btn.layer?.backgroundColor = (
-                active
-                ? NSColor.white.withAlphaComponent(0.26)
-                : NSColor(calibratedWhite: 0.10, alpha: 0.95)
-            ).cgColor
-            btn.layer?.borderColor = (
-                active
-                ? NSColor.white.withAlphaComponent(0.75)
-                : NSColor.white.withAlphaComponent(0.24)
-            ).cgColor
+            btn.title = ""
+            btn.image = greyboardMakeSettingsGearImage(stayActive: active)
+            btn.imagePosition = .imageOnly
+            btn.imageScaling = .scaleNone
+            btn.isBordered = false
+            (btn.cell as? NSButtonCell)?.highlightsBy = []
+            btn.wantsLayer = true
+            btn.layer?.backgroundColor = NSColor.clear.cgColor
+            btn.layer?.borderColor = NSColor.clear.cgColor
+            btn.layer?.borderWidth = 0
+            btn.layer?.cornerRadius = 0
+            btn.layer?.shadowOpacity = 0
         }
+        greyboardSettingsStayToggleRef?.setOn(active, animated: false)
     }
 
     private func greyboardHandleFlagsChanged(_ flags: NSEvent.ModifierFlags) {
         let capsNow = flags.contains(.capsLock)
-        if capsNow != Self.greyboardLastCapsLock {
-            Self.greyboardLastCapsLock = capsNow
-            if capsNow {
-                Self.greyboardStayPinned = true
-            } else {
-                Self.greyboardStayPinned = false
-            }
-        }
+        guard capsNow != Self.greyboardLastCapsLock else { return }
+        Self.greyboardLastCapsLock = capsNow
+        Self.greyboardStayPinned = capsNow
         greyboardSyncStayButton()
         if !greyboardIsStayActive(), let w = window, w.isVisible, !w.isKeyWindow {
             greyboardAllowForceHide = true
@@ -712,17 +659,18 @@ final class GreyboardAppDelegate:
         if !entry.preview.isEmpty {
             pbItem.setString(entry.preview, forType: .string)
         }
-        if let img = entry.image {
-            if let tiff = img.tiffRepresentation {
-                pbItem.setData(tiff, forType: .tiff)
-            }
-            if let tiff = img.tiffRepresentation,
-               let rep = NSBitmapImageRep(data: tiff),
-               let png = rep.representation(using: .png, properties: [:]) {
-                pbItem.setData(png, forType: .png)
-            }
-            if let url = greyboardWriteTempDropFile(image: img, preferredName: "greyboard-\(row + 1)") {
-                pbItem.setString(url.absoluteString, forType: .fileURL)
+        if let img = greyboardLazyThumbnail(for: entry) {
+            autoreleasepool {
+                if let tiff = img.tiffRepresentation {
+                    pbItem.setData(tiff, forType: .tiff)
+                    if let rep = NSBitmapImageRep(data: tiff),
+                       let png = rep.representation(using: .png, properties: [:]) {
+                        pbItem.setData(png, forType: .png)
+                    }
+                }
+                if let url = greyboardWriteTempDropFile(image: img, preferredName: "greyboard-\(row + 1)") {
+                    pbItem.setString(url.absoluteString, forType: .fileURL)
+                }
             }
         }
         guard let dragSource = sourceView as? NSDraggingSource else { return false }
@@ -735,7 +683,7 @@ final class GreyboardAppDelegate:
                 img.addRepresentation(rep)
                 return img
             }
-            return entry.image ?? NSImage(size: rect.size)
+            return greyboardLazyThumbnail(for: entry) ?? NSImage(size: rect.size)
         }()
         dragItem.setDraggingFrame(rect, contents: snap)
         sourceView.beginDraggingSession(with: [dragItem], event: event, source: dragSource)
@@ -770,14 +718,32 @@ final class GreyboardAppDelegate:
             return
         }
 
-        // Hide Greyboard first.
-        window.orderOut(nil)
+        // Keep Greyboard visible when Stay mode is pinned, while yielding key focus to target app.
+        let keepOpenForStay = greyboardIsStayActive()
+        if keepOpenForStay {
+            window.allowKeyFocus = false
+            window.becomesKeyOnlyIfNeeded = true
+            window.makeFirstResponder(nil)
+            window.resignKey()
+        } else {
+            window.orderOut(nil)
+        }
 
-        application.activate(
-            options: [
-                .activateIgnoringOtherApps
-            ]
-        )
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: application)
+        }
+        application.activate()
+
+        if keepOpenForStay {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { [weak self] in
+                guard let self, let w = self.window else { return }
+                w.allowKeyFocus = true
+                w.becomesKeyOnlyIfNeeded = false
+                if self.greyboardIsStayActive() {
+                    w.orderFrontRegardless()
+                }
+            }
+        }
 
         DispatchQueue.main.asyncAfter(
             deadline:
@@ -849,6 +815,8 @@ final class GreyboardAppDelegate:
     // Launch
     // --------------------------------------------------------
 
+    private var launchSettleWorkItem: DispatchWorkItem?
+
     func applicationDidFinishLaunching(
         _ notification: Notification
     ) {
@@ -878,6 +846,7 @@ final class GreyboardAppDelegate:
         buildUI()
         greyboardHotkeyStatus("launch: buildUI returned")
         installKeyboardMonitor()
+        greyboardInstallCaptureShortcutIfNeeded()
         greyboardHotkeyStatus("launch: installKeyboardMonitor returned")
         startClipboardWatcher()
         startScreenshotWatcher()
@@ -1102,69 +1071,164 @@ final class GreyboardAppDelegate:
         )
     }
 
+    private static var greyboardDidBackupHistoryThisLaunch = false
+
+    private func greyboardRollingBackup(
+        of fileURL: URL,
+        label: String,
+        keepLast: Int = 15
+    ) {
+        let fm = FileManager.default
+        guard let oldData = try? Data(contentsOf: fileURL), !oldData.isEmpty else {
+            return
+        }
+        let backupDir = greyboardFolder.appendingPathComponent("Backups", isDirectory: true)
+        do {
+            try fm.createDirectory(at: backupDir, withIntermediateDirectories: true)
+        } catch {
+            return
+        }
+        let prefix = "\(label)-"
+        let existing = ((try? fm.contentsOfDirectory(
+            at: backupDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []).filter {
+            let name = $0.lastPathComponent
+            return name.hasPrefix(prefix) && name.hasSuffix(".json")
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        if let latest = existing.last,
+           let latestData = try? Data(contentsOf: latest),
+           latestData == oldData {
+            return
+        }
+
+        let stamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let dest = backupDir.appendingPathComponent("\(prefix)\(stamp).json")
+        do {
+            try oldData.write(to: dest, options: [.atomic])
+        } catch {
+            return
+        }
+
+        var all = existing
+        all.append(dest)
+        if all.count > keepLast {
+            for stale in all.prefix(all.count - keepLast) {
+                try? fm.removeItem(at: stale)
+            }
+        }
+    }
+
+    func loadPinnedIDs() -> Set<String> {
+        guard FileManager.default.fileExists(atPath: pinnedIDsURL.path) else {
+            return []
+        }
+        guard let data = try? Data(contentsOf: pinnedIDsURL),
+              let ids = try? JSONDecoder().decode([String].self, from: data) else {
+            greyboardRollingBackup(of: pinnedIDsURL, label: "pinned-ids-corrupt")
+            print("[Greyboard] WARNING: pinned-ids-v1.json unreadable; backed up.")
+            return []
+        }
+        return Set(ids)
+    }
+
+    func savePinnedIDs(_ ids: [String]) {
+        let uniqueSorted = Array(Set(ids)).sorted()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(uniqueSorted) else { return }
+        if let oldData = try? Data(contentsOf: pinnedIDsURL), oldData != data {
+            greyboardRollingBackup(of: pinnedIDsURL, label: "pinned-ids")
+        }
+        try? data.write(to: pinnedIDsURL, options: [.atomic])
+    }
+
     func loadHistory() {
+        var persistedPinned = loadPinnedIDs()
+        var history: [ClipboardHistoryEntry] = []
+        var historyDecodeFailed = false
 
-        guard
-            let data = try? Data(contentsOf: historyURL)
-        else {
-            return
-        }
+        if let data = try? Data(contentsOf: historyURL) {
+            let isoDecoder = JSONDecoder()
+            isoDecoder.dateDecodingStrategy = .iso8601
+            let rawDecoder = JSONDecoder()
 
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-
-        guard
-            var history = try? decoder.decode(
-                [ClipboardHistoryEntry].self,
-                from: data
-            )
-        else {
-            print("[Greyboard] History decode failed:")
-            print("[Greyboard] Decode error: \\(error)")
-            return
-        }
-
-        // Screenshot files are NOT ordinary clipboard history.
-        // Any screenshot record already stored by an older prototype
-        // is removed from Greyboard history on startup.
-        let before = history.count
-
-        history.removeAll {
-            $0.sourceKind == "SCREENSHOT" ||
-            $0.id.hasPrefix("SCREENSHOT-")
-        }
-
-        let removed = before - history.count
-
-        if removed > 0 {
-            print(
-                "[Greyboard] Removed \(removed) stale screenshot history entries."
-            )
-
-            if let cleaned =
-                try? JSONEncoder().encode(history) {
-                try? cleaned.write(
-                    to: historyURL,
-                    options: [.atomic]
-                )
+            if let decoded = (try? isoDecoder.decode([ClipboardHistoryEntry].self, from: data))
+                ?? (try? rawDecoder.decode([ClipboardHistoryEntry].self, from: data)) {
+                history = decoded
+            } else {
+                historyDecodeFailed = true
+                greyboardRollingBackup(of: historyURL, label: "clipboard-history-corrupt")
+                let rescue = greyboardFolder.appendingPathComponent("clipboard-history-corrupt-\(Int(Date().timeIntervalSince1970)).json")
+                try? data.write(to: rescue, options: [.atomic])
+                print("[Greyboard] Backed up unreadable history to \(rescue.lastPathComponent)")
             }
         }
 
+        // Remove only screenshots whose source file no longer exists on disk
+        history.removeAll { item in
+            guard item.sourceKind == "SCREENSHOT" || item.id.hasPrefix("SCREENSHOT-") else {
+                return false
+            }
+            guard let path = item.sourcePath else { return true }
+            return !FileManager.default.fileExists(atPath: path)
+        }
+
+        // Recover any surviving raw Clipboard folders on disk not in the Bin (always keep bundled entries)
+        let binnedIDs = Set(clipboardBin.map { $0.id })
+        let protectedBundleIDs = greyboardProtectedEntryIDs()
+        var knownIDs = Set(history.map { $0.id })
+        if let diskFolders = try? FileManager.default.contentsOfDirectory(
+            at: clipboardFolder,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            var recovered: [ClipboardHistoryEntry] = []
+            for folder in diskFolders {
+                let id = folder.lastPathComponent
+                guard !knownIDs.contains(id), (!binnedIDs.contains(id) || protectedBundleIDs.contains(id)) else { continue }
+                if let diskEntry = loadHistoryEntryFromDisk(id: id) {
+                    recovered.append(diskEntry)
+                    knownIDs.insert(id)
+                }
+            }
+            if !recovered.isEmpty {
+                recovered.sort { $0.capturedAt > $1.capturedAt }
+                history.append(contentsOf: recovered)
+                history.sort { $0.capturedAt > $1.capturedAt }
+                print("[Greyboard] Recovered \(recovered.count) surviving clipboard items from disk.")
+            }
+        }
+
+        // Merge pinned flags from both history and pinned-ids-v1.json
+        for item in history where item.pinned {
+            persistedPinned.insert(item.id)
+        }
+
+        history = history.map { item in
+            ClipboardHistoryEntry(
+                id: item.id,
+                capturedAt: item.capturedAt,
+                itemCount: item.itemCount,
+                representationCount: item.representationCount,
+                primaryTypes: item.primaryTypes,
+                pinned: item.pinned || persistedPinned.contains(item.id),
+                sourceKind: item.sourceKind,
+                sourcePath: item.sourcePath,
+                lastUsedAt: item.lastUsedAt
+            )
+        }
+        history.sort { $0.capturedAt > $1.capturedAt }
+
         entries =
             history.map { original in
-
-                let display =
-                    makeDisplayEntry(
-                        original
-                    )
+                let display = makeDisplayEntry(original)
 
                 guard
-                    greyboardWebURL(
-                        from: display.preview
-                    ) != nil,
-                    !original.primaryTypes.contains(
-                        "URL"
-                    )
+                    greyboardWebURL(from: display.preview) != nil,
+                    !original.primaryTypes.contains("URL")
                 else {
                     return display
                 }
@@ -1174,26 +1238,25 @@ final class GreyboardAppDelegate:
                         id: original.id,
                         capturedAt: original.capturedAt,
                         itemCount: original.itemCount,
-                        representationCount:
-                            original.representationCount,
+                        representationCount: original.representationCount,
                         primaryTypes: ["URL"],
                         pinned: original.pinned,
                         sourceKind: original.sourceKind,
-                        sourcePath: original.sourcePath
+                        sourcePath: original.sourcePath,
+                        lastUsedAt: original.lastUsedAt
                     )
 
-                var updated =
-                    display
-
-                updated.history =
-                    normalized
-
-                updated.symbol =
-                    "↗"
-
+                var updated = display
+                updated.history = normalized
+                updated.symbol = "↗"
                 return updated
             }
 
+        if !historyDecodeFailed {
+            saveHistory(allowPinShrinking: false)
+        } else {
+            print("[Greyboard] Skipping saveHistory() on launch because clipboard-history.json failed to decode.")
+        }
         applyFilter()
 
         print(
@@ -1201,16 +1264,38 @@ final class GreyboardAppDelegate:
         )
     }
 
-    func saveHistory() {
+    private static var lastSavedPinnedSet: Set<String>?
 
+    func saveHistory(allowPinShrinking: Bool = true) {
         let history =
             entries.map {
                 $0.history
             }
 
+        if history.isEmpty && !allowPinShrinking,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: historyURL.path),
+           let sz = attrs[.size] as? NSNumber,
+           sz.intValue > 16 {
+            print("[Greyboard] Refusing to overwrite non-empty history with empty list during load.")
+            return
+        }
+
+        var pinnedNow = history.filter { $0.pinned }.map { $0.id }
+        if !allowPinShrinking {
+            let existingPins = loadPinnedIDs()
+            if !existingPins.isEmpty {
+                pinnedNow = Array(Set(pinnedNow).union(existingPins))
+            }
+        }
+        let pinnedSet = Set(pinnedNow)
+        if Self.lastSavedPinnedSet != pinnedSet {
+            savePinnedIDs(pinnedNow)
+            Self.lastSavedPinnedSet = pinnedSet
+        }
+
         let encoder = JSONEncoder()
         encoder.outputFormatting =
-            [.prettyPrinted, .sortedKeys]
+            [.sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
 
         guard
@@ -1218,6 +1303,12 @@ final class GreyboardAppDelegate:
                 try? encoder.encode(history)
         else {
             return
+        }
+
+        let existingSize = ((try? FileManager.default.attributesOfItem(atPath: historyURL.path)[.size]) as? NSNumber)?.intValue ?? 0
+        if !Self.greyboardDidBackupHistoryThisLaunch || (existingSize > 0 && data.count < existingSize) {
+            greyboardRollingBackup(of: historyURL, label: "clipboard-history")
+            Self.greyboardDidBackupHistoryThisLaunch = true
         }
 
         try? data.write(
@@ -1521,6 +1612,129 @@ final class GreyboardAppDelegate:
         url.lastPathComponent
     }
 
+    private func greyboardAspectMaxPixelSize(
+        for source: CGImageSource,
+        targetSize: CGSize,
+        hardCap: CGFloat = 960
+    ) -> CGFloat {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue,
+              let ph = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue,
+              pw > 0, ph > 0 else {
+            return min(hardCap, max(targetSize.width, targetSize.height))
+        }
+        var w = CGFloat(pw)
+        var h = CGFloat(ph)
+        if let orient = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue,
+           (5...8).contains(orient) {
+            swap(&w, &h)
+        }
+        let scale = min(1.0, max(targetSize.width / w, targetSize.height / h))
+        return min(hardCap, max(96, ceil(max(w, h) * scale)))
+    }
+
+    private func greyboardDownsampledThumbnail(
+        from url: URL,
+        targetSize: CGSize = CGSize(width: 580, height: 260)
+    ) -> NSImage? {
+        return autoreleasepool { () -> NSImage? in
+            let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
+                return nil
+            }
+            let maxPx = greyboardAspectMaxPixelSize(for: src, targetSize: targetSize)
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPx
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+                return nil
+            }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+    }
+
+    private func greyboardDownsampledThumbnail(
+        from data: Data,
+        targetSize: CGSize = CGSize(width: 580, height: 260)
+    ) -> NSImage? {
+        return autoreleasepool { () -> NSImage? in
+            let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let src = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) else {
+                return nil
+            }
+            let maxPx = greyboardAspectMaxPixelSize(for: src, targetSize: targetSize)
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPx
+            ]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+                return nil
+            }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+    }
+
+    private static let greyboardThumbnailCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 18
+        cache.totalCostLimit = 10 * 1024 * 1024
+        return cache
+    }()
+
+    func greyboardLazyThumbnail(
+        for entry: DisplayEntry,
+        targetSize: CGSize = CGSize(width: 580, height: 260)
+    ) -> NSImage? {
+        if let existing = entry.image {
+            return existing
+        }
+        let key = "\(entry.history.id)@\(Int(targetSize.width))x\(Int(targetSize.height))" as NSString
+        if let cached = Self.greyboardThumbnailCache.object(forKey: key) {
+            return cached
+        }
+        var loaded: NSImage?
+        if entry.history.sourceKind == "SCREENSHOT",
+           let sourcePath = entry.history.sourcePath {
+            loaded = greyboardDownsampledThumbnail(from: URL(fileURLWithPath: sourcePath), targetSize: targetSize)
+        } else if entry.history.sourceKind == "CLIPBOARD" || entry.history.sourceKind == nil {
+            let folder = clipboardFolder.appendingPathComponent(entry.history.id)
+            let recordURL = folder.appendingPathComponent("record.json")
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            if let data = try? Data(contentsOf: recordURL),
+               let record = try? decoder.decode(ClipboardRecord.self, from: data) {
+                outer: for item in record.items {
+                    for rep in item.representations {
+                        let type = rep.type.lowercased()
+                        let ext = (rep.fileName as NSString).pathExtension.lowercased()
+                        let isImgType = type == "public.png" || type == "public.tiff" || type == "public.jpeg"
+                            || type == "public.heic" || type == "public.heif" || type == "public.webp"
+                            || type == "org.webmproject.webp" || type == "com.compuserve.gif"
+                            || type == "public.bmp" || type == "public.jpeg-2000"
+                            || ["png", "jpg", "jpeg", "tiff", "tif", "heic", "heif", "webp", "gif", "bmp"].contains(ext)
+                        if isImgType {
+                            let file = folder.appendingPathComponent(rep.fileName)
+                            if let img = greyboardDownsampledThumbnail(from: file, targetSize: targetSize) {
+                                loaded = img
+                                break outer
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let img = loaded {
+            let estCost = Int(img.size.width * img.size.height * 4)
+            Self.greyboardThumbnailCache.setObject(img, forKey: key, cost: max(1, estCost))
+        }
+        return loaded
+    }
+
     func makeDisplayEntry(
         _ entry: ClipboardHistoryEntry
     ) -> DisplayEntry {
@@ -1529,23 +1743,10 @@ final class GreyboardAppDelegate:
         if entry.sourceKind == "SCREENSHOT",
            let sourcePath = entry.sourcePath {
 
-            let url =
-                URL(fileURLWithPath: sourcePath)
-
-            if let image =
-                NSImage(contentsOf: url) {
-
-                return DisplayEntry(
-                    history: entry,
-                    preview: "Screenshot",
-                    image: image,
-                    symbol: "▧"
-                )
-            }
-
+            let exists = FileManager.default.fileExists(atPath: sourcePath)
             return DisplayEntry(
                 history: entry,
-                preview: "Screenshot unavailable",
+                preview: exists ? "Screenshot" : "Screenshot unavailable",
                 image: nil,
                 symbol: "▧"
             )
@@ -1673,15 +1874,11 @@ final class GreyboardAppDelegate:
                             rep.fileName
                         )
 
-                if let data =
-                    try? Data(contentsOf: file),
-                   let image =
-                    NSImage(data: data) {
-
+                if FileManager.default.fileExists(atPath: file.path) {
                     return DisplayEntry(
                         history: entry,
                         preview: "Image",
-                        image: image,
+                        image: nil,
                         symbol: "▧"
                     )
                 }
@@ -2003,21 +2200,12 @@ private func greyboardMakeGlassLatch(frame: NSRect) -> NSView {
     bailPath.addLine(to: CGPoint(x: 85, y: 20))
     bail.path = bailPath
     bail.fillColor = NSColor.clear.cgColor
-    bail.strokeColor = NSColor(calibratedWhite: 0.86, alpha: 0.85).cgColor
+    bail.strokeColor = NSColor(calibratedWhite: 0.88, alpha: 1.0).cgColor
     bail.lineWidth = 3.0
     bail.lineCap = .round
     latch.layer?.addSublayer(bail)
 
-    // Solid dark carbon backing plate so latch reads cleanly on white and dark surfaces
-    let plateBack = CAShapeLayer()
-    let plateRect = NSRect(x: 18, y: 4, width: 96, height: 22)
-    plateBack.path = CGPath(roundedRect: plateRect, cornerWidth: 6, cornerHeight: 6, transform: nil)
-    plateBack.fillColor = NSColor(calibratedWhite: 0.08, alpha: 0.96).cgColor
-    plateBack.strokeColor = NSColor.white.withAlphaComponent(0.28).cgColor
-    plateBack.lineWidth = 1.0
-    latch.layer?.addSublayer(plateBack)
-
-    // Sculpted clamp plate
+    // Sculpted clamp plate (100% solid opaque layers so it never shifts color over any backdrop)
     let bodyPath = CGMutablePath()
     bodyPath.move(to: CGPoint(x: 20, y: 20))
     bodyPath.addQuadCurve(to: CGPoint(x: 24, y: 24), control: CGPoint(x: 20, y: 24))
@@ -2029,13 +2217,20 @@ private func greyboardMakeGlassLatch(frame: NSRect) -> NSView {
     bodyPath.addQuadCurve(to: CGPoint(x: 8, y: 6), control: CGPoint(x: 6.8, y: 4))
     bodyPath.closeSubpath()
 
+    let plateBack = CAShapeLayer()
+    plateBack.path = bodyPath
+    plateBack.fillColor = NSColor(calibratedWhite: 0.12, alpha: 1.0).cgColor
+    plateBack.strokeColor = NSColor(calibratedWhite: 0.28, alpha: 1.0).cgColor
+    plateBack.lineWidth = 1.0
+    latch.layer?.addSublayer(plateBack)
+
     let grad = CAGradientLayer()
     grad.frame = latch.bounds
     grad.colors = [
-        NSColor(calibratedWhite: 0.90, alpha: 0.84).cgColor,
-        NSColor(calibratedWhite: 0.72, alpha: 0.70).cgColor,
-        NSColor(calibratedWhite: 0.54, alpha: 0.64).cgColor,
-        NSColor(calibratedWhite: 0.82, alpha: 0.80).cgColor
+        NSColor(calibratedWhite: 0.88, alpha: 1.0).cgColor,
+        NSColor(calibratedWhite: 0.72, alpha: 1.0).cgColor,
+        NSColor(calibratedWhite: 0.56, alpha: 1.0).cgColor,
+        NSColor(calibratedWhite: 0.80, alpha: 1.0).cgColor
     ]
     let mask = CAShapeLayer()
     mask.path = bodyPath
@@ -2045,13 +2240,13 @@ private func greyboardMakeGlassLatch(frame: NSRect) -> NSView {
     let stroke = CAShapeLayer()
     stroke.path = bodyPath
     stroke.fillColor = NSColor.clear.cgColor
-    stroke.strokeColor = NSColor.white.withAlphaComponent(0.30).cgColor
-    stroke.lineWidth = 0.8
+    stroke.strokeColor = NSColor(calibratedWhite: 0.92, alpha: 1.0).cgColor
+    stroke.lineWidth = 0.85
     latch.layer?.addSublayer(stroke)
 
     let hinge = CAShapeLayer()
     hinge.path = CGPath(roundedRect: CGRect(x: 22, y: 14.5, width: 88, height: 3.0), cornerWidth: 1.5, cornerHeight: 1.5, transform: nil)
-    hinge.fillColor = NSColor.black.withAlphaComponent(0.32).cgColor
+    hinge.fillColor = NSColor(calibratedWhite: 0.18, alpha: 1.0).cgColor
     latch.layer?.addSublayer(hinge)
 
     for rx in [30.0, 102.0] {
@@ -2121,7 +2316,9 @@ private final class GreyboardImageCardView: NSView, NSDraggingSource {
     func setSelectedState(_ selected: Bool) {
         self.isSelectedCard = selected
         wantsLayer = true
-        layer?.masksToBounds = false
+        layer?.cornerRadius = 11
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = !selected
         if selected {
             layer?.borderWidth = 1.5
             layer?.borderColor = NSColor(calibratedWhite: 0.92, alpha: 0.82).cgColor
@@ -2219,36 +2416,52 @@ private final class GreyboardImageCardView: NSView, NSDraggingSource {
 
 private final class GreyboardGradientTileView: NSView {
     private let gradientLayer = CAGradientLayer()
+    private let sheenLayer = CAGradientLayer()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        let skin = GreyboardTheme.active
         wantsLayer = true
-        layer?.cornerRadius = 10
+        layer?.cornerRadius = skin.cardRadius
         layer?.masksToBounds = false
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOpacity = 0.16
-        layer?.shadowRadius = 2.5
-        layer?.shadowOffset = CGSize(width: 0, height: -1)
+        layer?.shadowOpacity = skin.tileShadowOpacity
+        layer?.shadowRadius = skin.tileShadowRadius
+        layer?.shadowOffset = CGSize(width: 0, height: -1.5)
 
-        gradientLayer.cornerRadius = 10
+        gradientLayer.cornerRadius = skin.cardRadius
+        gradientLayer.cornerCurve = .continuous
         gradientLayer.masksToBounds = true
         gradientLayer.colors = [
-            NSColor(calibratedWhite: 0.09, alpha: 0.90).cgColor,
-            NSColor(calibratedWhite: 0.065, alpha: 0.94).cgColor
+            skin.tileTopColor.cgColor,
+            skin.tileBottomColor.cgColor
         ]
         gradientLayer.startPoint = CGPoint(x: 0.0, y: 1.0)
         gradientLayer.endPoint = CGPoint(x: 1.0, y: 0.0)
-        gradientLayer.borderWidth = 0.5
+        gradientLayer.borderWidth = skin.tileBorderWidth
         layer?.addSublayer(gradientLayer)
+
+        sheenLayer.cornerRadius = skin.cardRadius
+        sheenLayer.cornerCurve = .continuous
+        sheenLayer.masksToBounds = true
+        sheenLayer.colors = [
+            skin.tileSheenTopColor.cgColor,
+            NSColor.clear.cgColor
+        ]
+        sheenLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+        sheenLayer.endPoint = CGPoint(x: 0.5, y: 0.58)
+        layer?.addSublayer(sheenLayer)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     func configure(isPinned: Bool) {
+        let skin = GreyboardTheme.active
+        gradientLayer.borderWidth = isPinned ? max(skin.tileBorderWidth, 1.0) : skin.tileBorderWidth
         gradientLayer.borderColor = (
             isPinned
-            ? NSColor.white.withAlphaComponent(0.34)
-            : NSColor.white.withAlphaComponent(0.15)
+            ? skin.tilePinnedBorderColor
+            : skin.tileBorderColor
         ).cgColor
     }
 
@@ -2257,6 +2470,7 @@ private final class GreyboardGradientTileView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         gradientLayer.frame = bounds
+        sheenLayer.frame = bounds
         CATransaction.commit()
     }
 }
@@ -2364,17 +2578,13 @@ private func greyboardStyleTileCell(_ cell: NSTableCellView, isPinned: Bool) {
 }
 
 private func greyboardStyleGlassButton(_ button: NSButton) {
-    button.isBordered = false
-    button.wantsLayer = true
-    button.layer?.cornerRadius = 7
-    button.layer?.borderWidth = 0.75
-    button.layer?.backgroundColor = NSColor(calibratedWhite: 0.07, alpha: 0.85).cgColor
-    button.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-    button.contentTintColor = .white
+    GreyboardTheme.applyGlassPill(button, active: false)
 }
 
     private func greyboardIsMediaTile(_ entry: DisplayEntry) -> Bool {
-        guard entry.image != nil else { return false }
+        if entry.history.sourceKind == "SCREENSHOT" {
+            return entry.preview != "Screenshot unavailable"
+        }
         let mediaTypes: Set<String> = ["IMAGE", "PNG", "JPG", "JPEG", "MP4"]
         for t in entry.history.primaryTypes {
             if mediaTypes.contains(t.uppercased()) { return true }
@@ -2488,18 +2698,17 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = true
-        window.level = .floating
+        window.level = .statusBar
         window.isFloatingPanel = true
         window.hidesOnDeactivate = false
         window.becomesKeyOnlyIfNeeded = false
         window.worksWhenModal = true
 
-        // Make the utility panel eligible to appear in the
-        // currently active full-screen app/Space.
+        // Appear reliably over native full-screen apps on the active Space.
         window.collectionBehavior = [
-            .canJoinAllApplications,
             .canJoinAllSpaces,
-            .fullScreenAuxiliary
+            .fullScreenAuxiliary,
+            .ignoresCycle
         ]
 
         window.commandDeleteHandler = {
@@ -2514,47 +2723,63 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
         surfaceHost.wantsLayer = true
         surfaceHost.layer?.cornerRadius = 16
         surfaceHost.layer?.masksToBounds = true
-        surfaceHost.layer?.borderWidth = 0.5
-        surfaceHost.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        surfaceHost.layer?.borderWidth = 1.0
+        surfaceHost.layer?.borderColor = NSColor.white.withAlphaComponent(0.32).cgColor
 
-        let background =
-            NSVisualEffectView(
-                frame:
-                    NSRect(
-                        x: 0,
-                        y: 0,
-                        width: width,
-                        height: height
-                    )
-            )
+        surfaceHost.layer?.cornerCurve = .continuous
+        surfaceHost.layer?.backgroundColor = NSColor(calibratedWhite: 0.08, alpha: 0.24).cgColor
 
-        background.appearance = NSAppearance(named: .darkAqua)
-        background.material = .hudWindow
-        background.blendingMode = .behindWindow
-        background.state = .active
-        background.alphaValue = 0.72
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 16
-        background.layer?.masksToBounds = true
+        // 08: Slow breathing mercury edge (borderColor + subtle cornerRadius)
+        let borderBreath = CABasicAnimation(keyPath: "borderColor")
+        borderBreath.fromValue = NSColor.white.withAlphaComponent(0.26).cgColor
+        borderBreath.toValue = NSColor(calibratedRed: 0.69, green: 0.88, blue: 1.0, alpha: 0.68).cgColor
+        borderBreath.duration = 6.0
+        borderBreath.autoreverses = true
+        borderBreath.repeatCount = .infinity
+        borderBreath.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        surfaceHost.layer?.add(borderBreath, forKey: "greyboardMercuryBorder")
 
-        background.isHidden = true
-        surfaceHost.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
-        surfaceHost.addSubview(background)
+        let radiusBreath = CABasicAnimation(keyPath: "cornerRadius")
+        radiusBreath.fromValue = 16.0
+        radiusBreath.toValue = 20.0
+        radiusBreath.duration = 6.0
+        radiusBreath.autoreverses = true
+        radiusBreath.repeatCount = .infinity
+        radiusBreath.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        surfaceHost.layer?.add(radiusBreath, forKey: "greyboardMercuryRadius")
+
         window.isMovableByWindowBackground = true
-        window.backgroundColor = NSColor.white.withAlphaComponent(0.0001)
-        greyboardApplyWindowFrostBlur(window, radius: 30)
+        window.backgroundColor = .clear
+        // 04: Clear glass lower blur radius (30 -> 14)
+        greyboardApplyWindowFrostBlur(window, radius: 14)
 
-        if #available(macOS 26.0, *) {
-            let nativeGlass = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-            nativeGlass.style = .regular
-            nativeGlass.cornerRadius = 16
-            nativeGlass.tintColor = NSColor.black.withAlphaComponent(0.14)
-            surfaceHost.addSubview(nativeGlass)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self, weak window] _ in
+            guard let window else { return }
+            self?.greyboardApplyWindowFrostBlur(window, radius: 14)
         }
 
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let nativeGlass = NSGlassEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+            nativeGlass.style = .clear
+            nativeGlass.cornerRadius = 16
+            nativeGlass.tintColor = NSColor.black.withAlphaComponent(0.24)
+            surfaceHost.addSubview(nativeGlass)
+        }
+        #endif
+
+        // 03 + 07: Lightweight bevel + magnetic hover glint overlay (non-blocking)
+        let glassRim = GreyboardLiquidGlassRimView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        glassRim.autoresizingMask = [.width, .height]
+        surfaceHost.addSubview(glassRim, positioned: .above, relativeTo: nil)
+
         // Pulled-down top latch so the full arch stays completely unclipped
-        let topLatch = greyboardMakeGlassLatch(frame: NSRect(x: (width - 132) / 2, y: height - 38, width: 132, height: 36))
-        topLatch.layer?.sublayerTransform = CATransform3DMakeScale(0.86, 0.86, 1.0)
+        let topLatch = greyboardMakeGlassLatch(frame: NSRect(x: round((width - 132) / 2), y: height - 35, width: 132, height: 36))
+        topLatch.layer?.sublayerTransform = CATransform3DIdentity
         surfaceHost.addSubview(topLatch)
 
         window.contentView = surfaceHost
@@ -2648,22 +2873,26 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
         let stayBtn =
             makeButton(
-                title: "Stay",
-                action: #selector(greyboardToggleStay(_:))
+                title: "",
+                action: #selector(greyboardToggleSettingsPopup(_:))
             )
         stayBtn.identifier = NSUserInterfaceItemIdentifier("GreyboardStayBtn")
         stayBtn.frame =
             NSRect(
-                x: width - 68,
-                y: height - 30,
-                width: 54,
-                height: 20
+                x: width - 38,
+                y: height - 33,
+                width: 26,
+                height: 26
             )
-        greyboardStyleGlassButton(stayBtn)
+        stayBtn.isBordered = false
+        (stayBtn.cell as? NSButtonCell)?.highlightsBy = []
+        stayBtn.wantsLayer = true
+        stayBtn.layer?.backgroundColor = NSColor.clear.cgColor
+        stayBtn.layer?.borderWidth = 0
+        stayBtn.isEnabled = true
+        stayBtn.toolTip = "Settings (center dot glows when Stay is active)"
         surfaceHost.addSubview(stayBtn)
         greyboardStayButtonRef = stayBtn
-        greyboardSyncStayButton()
-
         greyboardSyncStayButton()
 
         NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
@@ -2744,7 +2973,11 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                     )
             )
 
+        scroll.scrollerStyle = .overlay
+        scroll.verticalScroller = GreyboardThinScroller()
         scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.horizontalScrollElasticity = .allowed
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -2756,13 +2989,28 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
         tableView.headerView = nil
         tableView.rowHeight = 64
+        tableView.style = .plain
+        tableView.intercellSpacing = NSSize(width: 0, height: 0)
+        tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
 
         tableView.allowsMultipleSelection = true
         tableView.allowsEmptySelection = true
 
-        // Top-bar Paste All button beside Clear All (visible only when 2+ items are selected)
+        // Top-bar Screen Lens & Precise Capture button (⌃⇧S)
+        let captureLensBtn = makeButton(title: "", action: #selector(greyboardStartScreenLensCapture))
+        captureLensBtn.frame = NSRect(x: width - 114, y: height - 94, width: 28, height: 23)
+        greyboardStyleGlassButton(captureLensBtn)
+        if let lensIcon = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "Screen Lens & Capture (⌃⇧J)") {
+            captureLensBtn.image = lensIcon
+            captureLensBtn.imagePosition = .imageOnly
+            captureLensBtn.contentTintColor = .white
+        }
+        captureLensBtn.toolTip = "Screen Lens, OCR, QR & Capture (⌃⇧J)"
+        surfaceHost.addSubview(captureLensBtn)
+
+        // Top-bar Paste All button beside Capture/Clear All (visible only when 2+ items are selected)
         let pasteAllTopBtn = makeButton(title: "Paste All", action: #selector(greyboardPasteSelectedItems))
-        pasteAllTopBtn.frame = NSRect(x: width - 170, y: height - 94, width: 84, height: 23)
+        pasteAllTopBtn.frame = NSRect(x: width - 202, y: height - 94, width: 84, height: 23)
         greyboardStyleGlassButton(pasteAllTopBtn)
         pasteAllTopBtn.isHidden = true
         surfaceHost.addSubview(pasteAllTopBtn)
@@ -2794,9 +3042,11 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self = self,
-                  event.modifierFlags.contains(.control),
+                  (event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control)),
+                  !event.modifierFlags.contains(.shift),
+                  !event.modifierFlags.contains(.option),
                   event.charactersIgnoringModifiers?.lowercased() == "v",
-                  !self.tableView.selectedRowIndexes.isEmpty else {
+                  self.tableView.selectedRowIndexes.count >= 2 else {
                 return event
             }
             self.greyboardPasteSelectedItems()
@@ -2915,12 +3165,13 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
             )
 
         column.width =
-            width - 16
+            scroll.contentView.bounds.width
 
         tableView.addTableColumn(column)
 
         scroll.documentView =
             tableView
+        tableView.sizeLastColumnToFit()
 
         surfaceHost.addSubview(scroll)
 
@@ -2945,9 +3196,97 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
             }
         }
 
-        // Greyboard stays hidden after launch.
-        // The Clipboard is summoned by the global shortcut.
-        window.orderOut(nil)
+        window.escapeHandler = { [weak self] in
+            return self?.typecaseManager.handleEscape() ?? false
+        }
+        window.allowSearchFocusHandler = { [weak self] pt in
+            self?.typecaseManager.prepareFocusForClick(atWindowPoint: pt)
+        }
+        typecaseManager.getPreferredTargetBundleID = { [weak self] in
+            return self?.greyboardPasteTargetBundleID
+        }
+        typecaseManager.suppressWatcherChangeCount = { [weak self] cc in
+            self?.lastChangeCount = cc
+        }
+        typecaseManager.keepBoardFloating = { [weak self] in
+            self?.window?.orderFrontRegardless()
+        }
+        typecaseManager.getWindow = { [weak self] in
+            return self?.window
+        }
+        typecaseManager.getSearchQuery = { [weak self] in
+            return self?.searchField?.stringValue ?? ""
+        }
+        typecaseManager.clearSearchQuery = { [weak self] in
+            self?.searchField?.stringValue = ""
+            self?.applyFilter()
+        }
+        // Put Pinned first (compact white pin icon), then Recents ▾ dropdown right beside it
+        let leftX = min(recent.frame.origin.x, pinned.frame.origin.x)
+        pinned.title = ""
+        pinned.isBordered = false
+        pinned.wantsLayer = true
+        pinned.layer?.backgroundColor = NSColor.clear.cgColor
+        pinned.layer?.borderWidth = 0
+        pinned.frame.origin.x = leftX
+        pinned.frame.size.width = 24
+        if let pinImg = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: "Pinned") {
+            pinned.image = pinImg
+            pinned.imagePosition = .imageOnly
+            pinned.contentTintColor = .white
+        }
+        recent.frame.origin.x = leftX + pinned.frame.width + 6
+        recent.target = self
+        recent.action = #selector(greyboardToggleBundleDropdown(_:))
+        greyboardBundleTriggerBtn = recent
+        greyboardRefreshBundleBar()
+
+        typecaseManager.attach(
+            to: surfaceHost,
+            topLatch: topLatch,
+            stayBtn: stayBtn,
+            searchField: searchField,
+            recentBtn: recent,
+            pinnedBtn: pinned,
+            clearBtn: clear,
+            pasteAllBtn: pasteAllTopBtn,
+            clipboardScrollView: scroll,
+            captureLensBtn: captureLensBtn
+        )
+
+        let shortVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+        let buildVer = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+        let currentPlaqueStamp = "\(shortVer) (\(buildVer))"
+        let plaqueStampKey = "greyboardLastPlaqueVersion"
+        let shouldShowPlaque = UserDefaults.standard.string(forKey: plaqueStampKey) != currentPlaqueStamp
+
+        if shouldShowPlaque {
+            UserDefaults.standard.set(currentPlaqueStamp, forKey: plaqueStampKey)
+            // Show the crystal title card centered for 6 seconds on first launch or update, then settle into the menu bar.
+            if let screen = NSScreen.main ?? NSScreen.screens.first {
+                let vis = screen.visibleFrame
+                let cx = vis.midX - window.frame.width * 0.5
+                let cy = vis.midY - window.frame.height * 0.5
+                window.setFrameOrigin(NSPoint(x: cx, y: cy))
+            }
+            window.orderFrontRegardless()
+            if !typecaseManager.isPlaqueOpen {
+                typecaseManager.toggleCrystalPlaque()
+            }
+            launchSettleWorkItem?.cancel()
+            let settleItem = DispatchWorkItem { [weak self] in
+                guard let self = self, let win = self.window else { return }
+                if self.typecaseManager.isPlaqueOpen {
+                    self.typecaseManager.toggleCrystalPlaque()
+                }
+                win.orderOut(nil)
+                self.launchSettleWorkItem = nil
+            }
+            launchSettleWorkItem = settleItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: settleItem)
+        } else {
+            window.orderOut(nil)
+        }
     }
 
     func makeButton(
@@ -3015,10 +3354,12 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                         .lowercased()
                         .contains(query)
 
-                return tabMatch && searchMatch
+                let bundleMatch = greyboardMatchesActiveBundle(entry.history)
+                return tabMatch && searchMatch && bundleMatch
             }
 
         tableView?.reloadData()
+        typecaseManager.handleSearchQueryChanged(query, clipboardResultCount: filteredEntries.count)
     }
 
     @objc
@@ -3082,6 +3423,16 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
         let pasteboard =
             NSPasteboard.general
 
+        let ignoredTypes: Set<NSPasteboard.PasteboardType> = [
+            NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
+            NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType"),
+            NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+        ]
+        if let types = pasteboard.types,
+           types.contains(where: { ignoredTypes.contains($0) }) {
+            return
+        }
+
         guard
             let pasteboardItems =
                 pasteboard.pasteboardItems,
@@ -3090,6 +3441,35 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
             return
         }
 
+        // Read pasteboard representations on the main thread before dispatching
+        // hashing and disk writes to a background utility queue.
+        var capturedPayloads: [[(typeRaw: String, data: Data)]] = []
+        for pasteboardItem in pasteboardItems {
+            var itemReps: [(typeRaw: String, data: Data)] = []
+            for type in pasteboardItem.types {
+                guard let data = pasteboardItem.data(forType: type) else {
+                    continue
+                }
+                itemReps.append((typeRaw: type.rawValue, data: data))
+            }
+            capturedPayloads.append(itemReps)
+        }
+
+        let firstItemText: String? = {
+            guard
+                let firstItem = pasteboardItems.first,
+                let textType = firstItem.types.first(where: {
+                    let lower = $0.rawValue.lowercased()
+                    return lower.contains("utf8") ||
+                           lower.contains("utf16") ||
+                           lower == "public.plain-text"
+                })
+            else {
+                return nil
+            }
+            return firstItem.string(forType: textType)
+        }()
+
         let id =
             UUID().uuidString
 
@@ -3097,225 +3477,206 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
             clipboardFolder
                 .appendingPathComponent(id)
 
-        do {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            do {
 
-            try FileManager.default.createDirectory(
-                at: folder,
-                withIntermediateDirectories: true
-            )
+                try FileManager.default.createDirectory(
+                    at: folder,
+                    withIntermediateDirectories: true
+                )
 
-            var storedItems:
-                [ClipboardItemRecord] = []
+                var storedItems:
+                    [ClipboardItemRecord] = []
 
-            var classifications:
-                [String] = []
+                let classifications:
+                    [String] = []
 
-            var totalRepresentations = 0
+                var totalRepresentations = 0
 
-            for (
-                itemIndex,
-                pasteboardItem
-            ) in pasteboardItems.enumerated() {
+                for (
+                    itemIndex,
+                    itemReps
+                ) in capturedPayloads.enumerated() {
 
-                var storedRepresentations:
-                    [ClipboardRepresentation] = []
+                    var storedRepresentations:
+                        [ClipboardRepresentation] = []
 
-                for type in pasteboardItem.types {
+                    for rep in itemReps {
 
-                    guard
-                        let data =
-                            pasteboardItem.data(
-                                forType: type
+                        let hash =
+                            SHA256.hash(data: rep.data)
+                                .map {
+                                    String(
+                                        format: "%02x",
+                                        $0
+                                    )
+                                }
+                                .joined()
+
+                        let fileName =
+                            String(
+                                format: "%03d-%@.bin",
+                                totalRepresentations,
+                                hash
                             )
-                    else {
-                        continue
+
+                        let file =
+                            folder
+                                .appendingPathComponent(
+                                    fileName
+                                )
+
+                        try rep.data.write(
+                            to: file,
+                            options: [.atomic]
+                        )
+
+                        storedRepresentations.append(
+                            ClipboardRepresentation(
+                                type: rep.typeRaw,
+                                fileName: fileName,
+                                byteCount: rep.data.count,
+                                sha256: hash
+                            )
+                        )
+
+                        // Classification is intentionally deferred.
+                        // One clipboard object can expose many representations.
+                        // The final classification is based on the object itself.
+
+                        totalRepresentations += 1
                     }
 
-                    let hash =
-                        SHA256.hash(data: data)
-                            .map {
-                                String(
-                                    format: "%02x",
-                                    $0
-                                )
-                            }
-                            .joined()
-
-                    let fileName =
-                        String(
-                            format: "%03d-%@.bin",
-                            totalRepresentations,
-                            hash
-                        )
-
-                    let file =
-                        folder
-                            .appendingPathComponent(
-                                fileName
-                            )
-
-                    try data.write(
-                        to: file,
-                        options: [.atomic]
-                    )
-
-                    storedRepresentations.append(
-                        ClipboardRepresentation(
-                            type: type.rawValue,
-                            fileName: fileName,
-                            byteCount: data.count,
-                            sha256: hash
+                    storedItems.append(
+                        ClipboardItemRecord(
+                            itemIndex: itemIndex,
+                            representations:
+                                storedRepresentations
                         )
                     )
-
-                    // Classification is intentionally deferred.
-                    // One clipboard object can expose many representations.
-                    // The final classification is based on the object itself.
-
-                    totalRepresentations += 1
                 }
 
-                storedItems.append(
-                    ClipboardItemRecord(
-                        itemIndex: itemIndex,
-                        representations:
-                            storedRepresentations
+                let record =
+                    ClipboardRecord(
+                        id: id,
+                        changeCount: changeCount,
+                        itemCount: storedItems.count,
+                        items: storedItems,
+                        capturedAt: Date()
                     )
+
+                let encoder =
+                    JSONEncoder()
+
+                encoder.outputFormatting =
+                    [.prettyPrinted, .sortedKeys]
+
+                encoder.dateEncodingStrategy =
+                    .iso8601
+
+                let recordData =
+                    try encoder.encode(record)
+
+                try recordData.write(
+                    to:
+                        folder.appendingPathComponent(
+                            "record.json"
+                        ),
+                    options: [.atomic]
                 )
-            }
 
-            let record =
-                ClipboardRecord(
-                    id: id,
-                    changeCount: changeCount,
-                    itemCount: storedItems.count,
-                    items: storedItems,
-                    capturedAt: Date()
-                )
+                var finalClassifications =
+                    classifications
 
-            let encoder =
-                JSONEncoder()
+                if
+                    let text = firstItemText,
+                    self?.greyboardWebURL(
+                        from: text
+                    ) != nil
+                {
+                    finalClassifications.removeAll {
+                        $0 == "TEXT"
+                    }
 
-            encoder.outputFormatting =
-                [.prettyPrinted, .sortedKeys]
-
-            encoder.dateEncodingStrategy =
-                .iso8601
-
-            let recordData =
-                try encoder.encode(record)
-
-            try recordData.write(
-                to:
-                    folder.appendingPathComponent(
-                        "record.json"
-                    ),
-                options: [.atomic]
-            )
-
-            var finalClassifications =
-                classifications
-
-            if
-                let firstItem =
-                    pasteboardItems.first,
-
-                let textType =
-                    firstItem.types.first(
-                        where: {
-                            let lower =
-                                $0.rawValue.lowercased()
-
-                            return
-                                lower.contains("utf8") ||
-                                lower.contains("utf16") ||
-                                lower == "public.plain-text"
-                        }
-                    ),
-
-                let text =
-                    firstItem.string(
-                        forType: textType
-                    ),
-
-                greyboardWebURL(
-                    from: text
-                ) != nil
-            {
-                finalClassifications.removeAll {
-                    $0 == "TEXT"
-                }
-
-                if !finalClassifications.contains(
-                    "URL"
-                ) {
-                    finalClassifications.append(
+                    if !finalClassifications.contains(
                         "URL"
-                    )
+                    ) {
+                        finalClassifications.append(
+                            "URL"
+                        )
+                    }
                 }
+
+                let capturedAt = record.capturedAt
+                let itemCount = record.itemCount
+                let repCount = totalRepresentations
+                let finalStoredItems = storedItems
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+
+                    let historyEntry =
+                        ClipboardHistoryEntry(
+                            id: id,
+                            capturedAt: capturedAt,
+                            itemCount: itemCount,
+                            representationCount: repCount,
+                            primaryTypes:
+                                finalStoredItems
+                                    .prefix(8)
+                                    .map {
+                                        self.classifyClipboardItem(
+                                            $0.representations,
+                                            folder: folder
+                                        )
+                                    },
+                            pinned: false,
+                            sourceKind: "CLIPBOARD",
+                            sourcePath: nil
+                        )
+
+                    let display =
+                        self.makeDisplayEntry(
+                            historyEntry
+                        )
+
+                    self.entries.insert(
+                        display,
+                        at: 0
+                    )
+
+                    self.applyFilter()
+
+                    self.saveHistory()
+
+                    print("")
+                    print(
+                        "[Greyboard] NEW CLIPBOARD ITEM"
+                    )
+                    print(
+                        "  \(id)"
+                    )
+                    print(
+                        "  \(repCount) representations"
+                    )
+                    print(
+                        "  \(classifications.joined(separator: ", "))"
+                    )
+                    print("")
+                }
+
+            } catch {
+
+                print(
+                    "[Greyboard] Clipboard capture failed:"
+                )
+
+                print(error)
+
+                try? FileManager.default.removeItem(
+                    at: folder
+                )
             }
-
-            let historyEntry =
-                ClipboardHistoryEntry(
-                    id: id,
-                    capturedAt: record.capturedAt,
-                    itemCount: record.itemCount,
-                    representationCount:
-                        totalRepresentations,
-                    primaryTypes:
-                        storedItems
-                            .prefix(8)
-                            .map {
-                                classifyClipboardItem(
-                                    $0.representations,
-                                    folder: folder
-                                )
-                            },
-                    pinned: false,
-                    sourceKind: "CLIPBOARD",
-                    sourcePath: nil
-                )
-
-            let display =
-                makeDisplayEntry(
-                    historyEntry
-                )
-
-            entries.insert(
-                display,
-                at: 0
-            )
-
-            applyFilter()
-
-            saveHistory()
-
-            print("")
-            print(
-                "[Greyboard] NEW CLIPBOARD ITEM"
-            )
-            print(
-                "  \(id)"
-            )
-            print(
-                "  \(totalRepresentations) representations"
-            )
-            print(
-                "  \(classifications.joined(separator: ", "))"
-            )
-            print("")
-
-        } catch {
-
-            print(
-                "[Greyboard] Clipboard capture failed:"
-            )
-
-            print(error)
-
-            try? FileManager.default.removeItem(
-                at: folder
-            )
         }
     }
 
@@ -3916,7 +4277,20 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
         func scanScreenshots() {
 
+        enum ScanCache {
+            nonisolated(unsafe) static var processedFiles: Set<String> = []
+            nonisolated(unsafe) static var lastFolderModDate: Date?
+        }
+
         let fm = FileManager.default
+
+        if let dirValues = try? screenshotFolder.resourceValues(forKeys: [.contentModificationDateKey]),
+           let dirMod = dirValues.contentModificationDate {
+            if ScanCache.lastFolderModDate == dirMod {
+                return
+            }
+            ScanCache.lastFolderModDate = dirMod
+        }
 
         guard
             let files = try? fm.contentsOfDirectory(
@@ -3956,12 +4330,21 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                 continue
             }
 
+            let modificationDate =
+                values.contentModificationDate ?? creationDate
+
+            let fileToken =
+                "\(url.lastPathComponent)|\(modificationDate.timeIntervalSince1970)"
+
+            if ScanCache.processedFiles.contains(fileToken) {
+                continue
+            }
+
             guard let data = try? Data(contentsOf: url) else {
                 continue
             }
 
-            let modificationDate =
-                values.contentModificationDate ?? creationDate
+            ScanCache.processedFiles.insert(fileToken)
 
             let key = screenshotKey(
                 url: url,
@@ -3978,6 +4361,7 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
             if clearedScreenshotKeys.contains(key) {
                 continue
             }
+
 
             // One identity. No duplicate screenshot entries.
             if entries.contains(where: {
@@ -4020,100 +4404,9 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
     var keyboardMonitor: Any?
     var globalClipboardShortcutMonitor: Any?
-    var greyboardCarbonHotKey: EventHotKeyRef?
-    var greyboardCarbonEventHandler: EventHandlerRef?
     var greyboardEventTap: CFMachPort?
     var greyboardEventTapSource: CFRunLoopSource?
     var clipboardDismissMouseMonitor: Any?
-
-    func installCarbonClipboardShortcut() {
-        // Remove any earlier registration owned by this delegate.
-        if let hotKey = greyboardCarbonHotKey {
-            UnregisterEventHotKey(hotKey)
-            greyboardCarbonHotKey = nil
-        }
-        if let handler = greyboardCarbonEventHandler {
-            RemoveEventHandler(handler)
-            greyboardCarbonEventHandler = nil
-        }
-
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-
-        let handlerStatus = InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, event, userData -> OSStatus in
-                guard let event, let userData else {
-                    return OSStatus(eventNotHandledErr)
-                }
-
-                var pressedID = EventHotKeyID()
-                let readStatus = GetEventParameter(
-                    event,
-                    EventParamName(kEventParamDirectObject),
-                    EventParamType(typeEventHotKeyID),
-                    nil,
-                    MemoryLayout<EventHotKeyID>.size,
-                    nil,
-                    &pressedID
-                )
-
-                guard readStatus == noErr else {
-                    return readStatus
-                }
-
-                guard
-                    pressedID.signature == OSType(0x47524244),
-                    pressedID.id == 1
-                else {
-                    return OSStatus(eventNotHandledErr)
-                }
-
-                let delegate = Unmanaged<GreyboardAppDelegate>
-                    .fromOpaque(userData)
-                    .takeUnretainedValue()
-
-                print("[Greyboard] CARBON CALLBACK RECEIVED.")
-                DispatchQueue.main.async {
-                    print("[Greyboard] Calling popover toggle on main thread.")
-                    delegate.toggleClipboardPopover()
-                }
-                return noErr
-            },
-            1,
-            &eventType,
-            UnsafeMutableRawPointer(
-                Unmanaged.passUnretained(self).toOpaque()
-            ),
-            &greyboardCarbonEventHandler
-        )
-
-        guard handlerStatus == noErr else {
-            print("[Greyboard] Carbon handler failed: \(handlerStatus)")
-            return
-        }
-
-        var hotKeyID = EventHotKeyID()
-        hotKeyID.signature = OSType(0x47524244)
-        hotKeyID.id = 1
-
-        let status = RegisterEventHotKey(
-            UInt32(kVK_ANSI_Z),
-            UInt32(controlKey | optionKey),
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &greyboardCarbonHotKey
-        )
-
-        if status == noErr {
-            print("[Greyboard] Global shortcut registered: Control + Option + Z")
-        } else {
-            print("[Greyboard] Carbon hotkey registration failed: \(status)")
-        }
-    }
 
     func installGreyboardEventTapShortcut() {
         greyboardHotkeyStatus("installGreyboardEventTapShortcut ENTERED pid=\(ProcessInfo.processInfo.processIdentifier) AXIsProcessTrusted=\(AXIsProcessTrusted()) ListenAccess=\(CGPreflightListenEventAccess())")
@@ -4188,10 +4481,9 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
     func startGreyboardWatchdog() {
         greyboardWatchdogTimer?.invalidate()
         greyboardWatchdogTimer = Timer.scheduledTimer(
-            withTimeInterval: 15,
+            withTimeInterval: 60,
             repeats: true
         ) { [weak self] _ in
-            greyboardTouchRunMarker()
             self?.greyboardWatchdogTick(reason: "timer")
         }
 
@@ -4224,6 +4516,19 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
     }
 
     func greyboardWatchdogTick(reason: String) {
+        let isWakeOrActive = reason.contains("Wake") || reason.contains("sessionDidBecomeActive")
+        if isWakeOrActive {
+            lastChangeCount = NSPasteboard.general.changeCount
+            if let oldTap = greyboardEventTap {
+                CGEvent.tapEnable(tap: oldTap, enable: false)
+                CFMachPortInvalidate(oldTap)
+                greyboardEventTap = nil
+                greyboardEventTapRef = nil
+            }
+            if AXIsProcessTrusted() {
+                installGreyboardEventTapShortcut()
+            }
+        }
         let trusted = AXIsProcessTrusted()
         if greyboardLastTrusted != trusted {
             if trusted {
@@ -4301,19 +4606,24 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                 matching: .keyDown
             ) { [weak self] event in
 
-                guard
-                    let self,
-                    event.modifierFlags.contains(.command)
-                else {
+                guard let self else {
                     return event
                 }
 
-                // Command-Z
-                if event.keyCode == 6 {
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                // Command-Z or Control-Z
+                if event.keyCode == 6,
+                   !mods.contains(.shift),
+                   !mods.contains(.option),
+                   (mods.contains(.command) || mods.contains(.control)) {
 
-                    print("[Greyboard] CMD-Z detected.")
+                    print("[Greyboard] UNDO shortcut (Cmd/Ctrl-Z) detected.")
                     self.undoLastBinItem()
                     return nil
+                }
+
+                guard mods.contains(.command) else {
+                    return event
                 }
 
                 // Command-Delete
@@ -4334,7 +4644,6 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                 return event
             }
 
-        // Register the system-wide shortcut through Carbon.
         // Register the system-wide shortcut through a CGEvent tap.
         installGreyboardEventTapShortcut()
 
@@ -4394,6 +4703,35 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
             return
         }
 
+        greyboardCloseBundleDropdown()
+        if greyboardDidPurgeCellsOnHide {
+            greyboardDidPurgeCellsOnHide = false
+            tableView?.reloadData()
+        }
+        if let clip = tableView?.enclosingScrollView?.contentView {
+            let curY = clip.bounds.origin.y
+            if clip.bounds.origin.x != 0 {
+                clip.scroll(to: NSPoint(x: 0, y: curY))
+                tableView?.enclosingScrollView?.reflectScrolledClipView(clip)
+            }
+            let targetW = max(200, clip.bounds.width)
+            if let col = tableView?.tableColumns.first {
+                col.minWidth = 100
+                col.maxWidth = 2000
+                col.width = targetW
+            }
+            tableView?.frame.size.width = targetW
+            tableView?.sizeLastColumnToFit()
+        }
+        if greyboardActiveBundleID != nil {
+            greyboardActiveBundleID = nil
+            applyFilter()
+            greyboardRefreshBundleBar()
+        }
+
+        typecaseManager.resetIfNeeded()
+        greyboardApplyWindowFrostBlur(window, radius: 30)
+
         let width = window.frame.width
         let height = window.frame.height
 
@@ -4445,6 +4783,8 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
         // Do NOT activate Greyboard.
         // The panel is a non-activating utility overlay, so
         // the current app remains the user's paste target.
+        //
+        window.alphaValue = 1
         window.orderFrontRegardless()
         window.makeKey()
         window.makeFirstResponder(tableView)
@@ -4459,8 +4799,46 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
         if greyboardIsStayActive() && !greyboardAllowForceHide {
             return
         }
+        greyboardCloseBundleDropdown()
         tableView.deselectAll(nil)
         window?.orderOut(nil)
+        Self.greyboardThumbnailCache.removeAllObjects()
+        for i in entries.indices where entries[i].image != nil {
+            entries[i].image = nil
+        }
+        for i in filteredEntries.indices where filteredEntries[i].image != nil {
+            filteredEntries[i].image = nil
+        }
+        greyboardPurgeVisibleCellImages()
+        greyboardDidPurgeCellsOnHide = true
+        typecaseManager.resetIfNeeded()
+        Darwin.malloc_zone_pressure_relief(nil, 0)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            if self?.window?.isVisible != true {
+                Darwin.malloc_zone_pressure_relief(nil, 0)
+            }
+        }
+    }
+
+    private func greyboardPurgeVisibleCellImages() {
+        guard let tableView else { return }
+        func strip(_ view: NSView) {
+            if let iv = view as? NSImageView, !(view.superview is GreyboardGradientTileView) {
+                iv.image = nil
+            }
+            if let contents = view.layer?.contents {
+                let obj = contents as AnyObject
+                if obj is NSImage || CFGetTypeID(obj) == CGImage.typeID {
+                    view.layer?.contents = nil
+                }
+            }
+            for sub in view.subviews {
+                strip(sub)
+            }
+        }
+        tableView.enumerateAvailableRowViews { rowView, _ in
+            strip(rowView)
+        }
     }
 
     // --------------------------------------------------------
@@ -4469,17 +4847,23 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
     @objc
     func clearAll() {
-        guard !entries.isEmpty else {
+        let protectedIDs = greyboardProtectedEntryIDs()
+        let kept = entries.filter {
+            $0.history.pinned || protectedIDs.contains($0.history.id)
+        }
+        let removed = entries.filter {
+            !($0.history.pinned || protectedIDs.contains($0.history.id))
+        }
+
+        guard !removed.isEmpty else {
+            print("[Greyboard] CLEAR ALL — no unpinned/unbundled items to clear (\(kept.count) protected).")
             return
         }
 
-        let removed =
-            entries
+        let count = removed.count
 
-        let count =
-            removed.count
-
-        // Mark all current screenshots in screenshotFolder as cleared so scanScreenshots() won't re-import them.
+        // Mark cleared screenshots only for non-protected entries.
+        let removedIDs = Set(removed.map { $0.history.id })
         let fm = FileManager.default
         if let files = try? fm.contentsOfDirectory(
             at: screenshotFolder,
@@ -4495,28 +4879,35 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                 }
                 let modDate = values.contentModificationDate ?? creationDate
                 let key = screenshotKey(url: url, data: data, creationDate: creationDate, modificationDate: modDate)
-                clearedScreenshotKeys.insert(key)
+                if removedIDs.contains("SCREENSHOT-\(key)") {
+                    clearedScreenshotKeys.insert(key)
+                }
             }
             saveClearedScreenshotKeys()
         }
 
-        // Move all current history into Bin.
+        // Move only non-protected history into Bin.
         binEntries(
             removed.map {
                 $0.history
             }
         )
 
-        entries.removeAll()
-        filteredEntries.removeAll()
+        entries = kept
+        let keptPinnedIDs = kept.compactMap { $0.history.pinned ? $0.history.id : nil }
+        savePinnedIDs(keptPinnedIDs)
+        applyFilter()
+        greyboardRefreshBundleBar()
 
         tableView.deselectAll(nil)
+        filteredEntries = filteredEntries.filter { greyboardMatchesActiveBundle($0.history) }
         tableView.reloadData()
 
         saveHistory()
+        greyboardPruneOrphanedFolders()
 
         print(
-            "[Greyboard] CLEAR ALL — \(count) item(s) moved to Bin."
+            "[Greyboard] CLEAR ALL — \(count) item(s) moved to Bin; \(kept.count) pinned/bundled item(s) kept."
         )
     }
 
@@ -4545,10 +4936,19 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
         // Image
 
-        if greyboardIsMediaTile(entry), let image = entry.image {
-            if let offset = greyboardImageRunOffset(at: row), offset % 2 == 1 {
-                return cell
-            }
+        if greyboardIsMediaTile(entry),
+           let offset = greyboardImageRunOffset(at: row),
+           offset % 2 == 1 {
+            greyboardAttachBundleDots(to: cell, entryID: entry.history.id)
+            return cell
+        }
+
+        let greyboardCardTarget: CGSize = {
+            let paired = (row + 1 < filteredEntries.count && greyboardIsMediaTile(filteredEntries[row + 1]))
+            return paired ? CGSize(width: 380, height: 220) : CGSize(width: 580, height: 260)
+        }()
+
+        if greyboardIsMediaTile(entry), let image = greyboardLazyThumbnail(for: entry, targetSize: greyboardCardTarget) {
 
             func makeSquareImageCard(itemImage: NSImage, targetRow: Int, orderText: String) -> NSView {
                 let item = self.filteredEntries[targetRow]
@@ -4556,6 +4956,7 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                 card.translatesAutoresizingMaskIntoConstraints = false
                 card.wantsLayer = true
                 card.layer?.cornerRadius = 11
+                card.layer?.cornerCurve = .continuous
                 card.layer?.masksToBounds = true
                 card.layer?.borderWidth = 0.75
                 card.layer?.borderColor = (
@@ -4567,6 +4968,8 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                 let thumb = NSView(frame: .zero)
                 thumb.translatesAutoresizingMaskIntoConstraints = false
                 thumb.wantsLayer = true
+                thumb.layer?.cornerRadius = 11
+                thumb.layer?.cornerCurve = .continuous
                 thumb.layer?.contentsGravity = .resizeAspectFill
                 thumb.layer?.contents = itemImage
                 thumb.layer?.masksToBounds = true
@@ -4663,7 +5066,7 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
             let leftCard = makeSquareImageCard(itemImage: image, targetRow: row, orderText: leftOrder)
             cell.addSubview(leftCard)
 
-            if hasPartner, let partnerImage = filteredEntries[row + 1].image {
+            if hasPartner, let partnerImage = greyboardLazyThumbnail(for: filteredEntries[row + 1], targetSize: CGSize(width: 380, height: 220)) {
                 let rightOrder = "\(runStart + 1)"
                 let rightCard = makeSquareImageCard(itemImage: partnerImage, targetRow: row + 1, orderText: rightOrder)
                 cell.addSubview(rightCard)
@@ -4688,10 +5091,11 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                 ])
             }
 
+            greyboardAttachBundleDots(to: cell, entryID: entry.history.id)
             return cell
 
         } else {
-            if let finderThumb = entry.image {
+            if let finderThumb = greyboardLazyThumbnail(for: entry, targetSize: CGSize(width: 96, height: 96)) {
                 let thumbHolder = NSImageView(frame: .zero)
                 thumbHolder.identifier = NSUserInterfaceItemIdentifier("GreyboardFinderThumb")
                 thumbHolder.image = finderThumb
@@ -4735,11 +5139,12 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                     entry.preview
             )
 
+        let textAvailW = max(140, tableView.bounds.width - 86)
         preview.frame =
             NSRect(
                 x: 62,
                 y: 29,
-                width: 285,
+                width: textAvailW,
                 height: 27
             )
 
@@ -4752,11 +5157,15 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                 ofSize: 12
             )
 
+        var isWebLinkRow = false
+
         if
             let url =
                 greyboardWebURL(
                     from: entry.preview
                 ) {
+
+            isWebLinkRow = true
 
             let linkButton =
                 NSButton(
@@ -4770,12 +5179,16 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                         )
                 )
 
+            let linkFont = NSFont.systemFont(ofSize: 12)
+            let linkTextW = ceil((entry.preview as NSString).size(withAttributes: [.font: linkFont]).width) + 8
+            let linkHitW = min(textAvailW, max(24, linkTextW))
+
             linkButton.frame =
                 NSRect(
                     x: 62,
-                    y: 29,
-                    width: 285,
-                    height: 27
+                    y: 33,
+                    width: linkHitW,
+                    height: 19
                 )
 
             linkButton.isBordered =
@@ -4788,9 +5201,13 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
                 .left
 
             linkButton.font =
-                NSFont.systemFont(
-                    ofSize: 12
-                )
+                linkFont
+
+            linkButton.lineBreakMode =
+                .byTruncatingTail
+
+            linkButton.cell?.usesSingleLineMode =
+                true
 
             linkButton.contentTintColor =
                 .linkColor
@@ -4804,6 +5221,14 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
             cell.addSubview(
                 linkButton
             )
+
+            let badgeInfo = greyboardCurrentLinkBrowserBadge(for: url)
+            let badgeView = NSImageView(frame: NSRect(x: 61, y: 11, width: 13, height: 13))
+            badgeView.identifier = NSUserInterfaceItemIdentifier("GreyboardLinkBrowserBadge")
+            badgeView.image = badgeInfo.image
+            badgeView.imageScaling = .scaleProportionallyDown
+            badgeView.toolTip = "Opens in \(badgeInfo.name)"
+            cell.addSubview(badgeView)
 
         } else {
 
@@ -4836,9 +5261,9 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
             metadata.frame =
                 NSRect(
-                    x: 62,
+                    x: isWebLinkRow ? 78 : 62,
                     y: 10,
-                    width: 285,
+                    width: isWebLinkRow ? max(40, textAvailW - 16) : textAvailW,
                     height: 16
                 )
 
@@ -4885,6 +5310,7 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
         greyboardStyleTileCell(cell, isPinned: entry.history.pinned)
 
+        greyboardAttachBundleDots(to: cell, entryID: entry.history.id)
         return cell
     }
 
@@ -4949,13 +5375,118 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
         hideClipboardPopover()
 
-        NSWorkspace.shared.open(
-            url
-        )
+        greyboardOpenURL(url)
+    }
 
-        print(
-            "[Greyboard] Opened link: \(url.absoluteString)"
-        )
+    private static let greyboardPreferredBrowserKey = "greyboardPreferredLinkBrowserBundleID"
+
+    private func greyboardPreferredBrowserBundleID() -> String? {
+        guard let id = UserDefaults.standard.string(forKey: Self.greyboardPreferredBrowserKey),
+              !id.isEmpty else {
+            return nil
+        }
+        return id
+    }
+
+    private func greyboardAvailableBrowsers(for url: URL) -> [(name: String, bundleID: String, appURL: URL)] {
+        let selfID = Bundle.main.bundleIdentifier
+        let rawURLs = NSWorkspace.shared.urlsForApplications(toOpen: url)
+        var byBundleID: [String: (name: String, bundleID: String, appURL: URL, rank: Int)] = [:]
+
+        for appURL in rawURLs {
+            guard let bundle = Bundle(url: appURL),
+                  let bundleID = bundle.bundleIdentifier,
+                  bundleID != selfID else {
+                continue
+            }
+            let path = appURL.path
+            let rank: Int
+            if path.hasPrefix("/Applications/") || path.hasPrefix("/System/Applications/") {
+                rank = 0
+            } else if path.hasPrefix(NSHomeDirectory() + "/Applications/") {
+                rank = 1
+            } else {
+                rank = 2
+            }
+            if let existing = byBundleID[bundleID], existing.rank <= rank {
+                continue
+            }
+            let displayName =
+                (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? appURL.deletingPathExtension().lastPathComponent
+            byBundleID[bundleID] = (displayName, bundleID, appURL, rank)
+        }
+
+        let preferredID = greyboardPreferredBrowserBundleID()
+        let defaultID = NSWorkspace.shared.urlForApplication(toOpen: url).flatMap { Bundle(url: $0)?.bundleIdentifier }
+
+        return byBundleID.values
+            .map { (name: $0.name, bundleID: $0.bundleID, appURL: $0.appURL) }
+            .sorted { a, b in
+                let aPref = (a.bundleID == preferredID)
+                let bPref = (b.bundleID == preferredID)
+                if aPref != bPref { return aPref }
+                let aDef = (a.bundleID == defaultID)
+                let bDef = (b.bundleID == defaultID)
+                if aDef != bDef { return aDef }
+                return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+            }
+    }
+
+    private func greyboardOpenURL(_ url: URL, usingAppURL forcedAppURL: URL? = nil, bundleIDOverride: String? = nil) {
+        let resolvedAppURL: URL? = {
+            if let forcedAppURL {
+                return forcedAppURL
+            }
+            if let targetID = bundleIDOverride ?? greyboardPreferredBrowserBundleID(),
+               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: targetID) {
+                return appURL
+            }
+            return nil
+        }()
+
+        if let appURL = resolvedAppURL {
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: config) { _, error in
+                if let error = error {
+                    print("[Greyboard] Open With failed (\(appURL.lastPathComponent)): \(error.localizedDescription)")
+                    DispatchQueue.main.async {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+            print("[Greyboard] Opened link in \(appURL.lastPathComponent): \(url.absoluteString)")
+        } else {
+            NSWorkspace.shared.open(url)
+            print("[Greyboard] Opened link in system default: \(url.absoluteString)")
+        }
+    }
+
+    @objc
+    func greyboardOpenLinkWithApp(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String: String],
+              let urlString = info["url"],
+              let url = URL(string: urlString),
+              let appPath = info["appPath"],
+              let bundleID = info["bundleID"],
+              !bundleID.isEmpty else {
+            return
+        }
+        UserDefaults.standard.set(bundleID, forKey: Self.greyboardPreferredBrowserKey)
+        Self.greyboardBrowserBadgeCache.removeAll()
+        tableView.reloadData()
+        hideClipboardPopover()
+        greyboardOpenURL(url, usingAppURL: URL(fileURLWithPath: appPath), bundleIDOverride: bundleID)
+    }
+
+    @objc
+    func greyboardResetLinkBrowser(_ sender: NSMenuItem) {
+        UserDefaults.standard.removeObject(forKey: Self.greyboardPreferredBrowserKey)
+        Self.greyboardBrowserBadgeCache.removeAll()
+        tableView.reloadData()
+        print("[Greyboard] Reset link browser preference to system default.")
     }
 
     @objc
@@ -4976,23 +5507,6 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
         let entry =
             filteredEntries[row]
 
-        if let url =
-            greyboardWebURL(
-                from: entry.preview
-            ) {
-
-            hideClipboardPopover()
-
-            NSWorkspace.shared.open(
-                url
-            )
-
-            print(
-                "[Greyboard] Opened link: \(url.absoluteString)"
-            )
-
-            return
-        }
 
         restore(
             entry.history
@@ -5012,6 +5526,9 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
     func menuWillOpen(
         _ menu: NSMenu
     ) {
+        if menu === tableView.menu {
+            menu.items.filter { $0.tag == 9902 }.forEach { menu.removeItem($0) }
+        }
         for item in menu.items where item.title.localizedCaseInsensitiveContains("open clipboard") {
             item.isHidden = true
         }
@@ -5036,10 +5553,91 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
         let entry =
             filteredEntries[row]
 
-        menu.items[0].title =
-            entry.history.pinned
-            ? "Unpin"
-            : "Pin"
+        if let pinItem = menu.items.first(where: { $0.title == "Pin" || $0.title == "Unpin" }) {
+            pinItem.title = entry.history.pinned ? "Unpin" : "Pin"
+        } else if !menu.items.isEmpty {
+            menu.items[0].title = entry.history.pinned ? "Unpin" : "Pin"
+        }
+        if menu === tableView.menu, let linkURL = greyboardWebURL(from: entry.preview) {
+            autoreleasepool {
+                let browsers = greyboardAvailableBrowsers(for: linkURL)
+                if !browsers.isEmpty {
+                    let openWithItem = NSMenuItem(title: "Open With", action: nil, keyEquivalent: "")
+                    openWithItem.tag = 9902
+                    let sub = NSMenu(title: "Open With")
+                    let preferredID = greyboardPreferredBrowserBundleID()
+                    let defaultID = NSWorkspace.shared.urlForApplication(toOpen: linkURL).flatMap { Bundle(url: $0)?.bundleIdentifier }
+
+                    for b in browsers {
+                        var title = b.name
+                        if b.bundleID == defaultID && preferredID != nil && preferredID != defaultID {
+                            title += " (Default)"
+                        }
+                        let mi = NSMenuItem(
+                            title: title,
+                            action: #selector(greyboardOpenLinkWithApp(_:)),
+                            keyEquivalent: ""
+                        )
+                        mi.target = self
+                        mi.representedObject = [
+                            "url": linkURL.absoluteString,
+                            "bundleID": b.bundleID,
+                            "appPath": b.appURL.path
+                        ]
+                        let isActive = (preferredID != nil) ? (b.bundleID == preferredID) : (b.bundleID == defaultID)
+                        mi.state = isActive ? .on : .off
+                        if let icon = NSWorkspace.shared.icon(forFile: b.appURL.path).copy() as? NSImage {
+                            icon.size = NSSize(width: 16, height: 16)
+                            mi.image = icon
+                        }
+                        sub.addItem(mi)
+                    }
+
+                    if preferredID != nil {
+                        sub.addItem(NSMenuItem.separator())
+                        let resetItem = NSMenuItem(
+                            title: "Reset to System Default",
+                            action: #selector(greyboardResetLinkBrowser(_:)),
+                            keyEquivalent: ""
+                        )
+                        resetItem.target = self
+                        sub.addItem(resetItem)
+                    }
+
+                    openWithItem.submenu = sub
+                    let pinIdx = menu.items.firstIndex(where: { $0.title == "Pin" || $0.title == "Unpin" })
+                    let insertAt = min(menu.items.count, (pinIdx ?? -1) + 1)
+                    menu.insertItem(openWithItem, at: insertAt)
+                }
+            }
+        }
+        menu.items.filter { $0.tag == 9901 }.forEach { menu.removeItem($0) }
+        if greyboardIsMediaTile(entry) {
+            let sep = NSMenuItem.separator()
+            sep.tag = 9901
+            menu.addItem(sep)
+
+            let annotateItem = NSMenuItem(
+                title: "Annotate Image…",
+                action: #selector(greyboardContextAnnotateImage(_:)),
+                keyEquivalent: ""
+            )
+            annotateItem.target = self
+            annotateItem.representedObject = entry.history.id
+            annotateItem.tag = 9901
+            menu.addItem(annotateItem)
+
+            let lensItem = NSMenuItem(
+                title: "Search with Google Lens",
+                action: #selector(greyboardContextSearchGoogleLens(_:)),
+                keyEquivalent: ""
+            )
+            lensItem.target = self
+            lensItem.representedObject = entry.history.id
+            lensItem.tag = 9901
+            menu.addItem(lensItem)
+        }
+        greyboardAppendBundleMenuItems(to: menu, forEntry: entry.history)
     }
 
     @objc
@@ -5185,6 +5783,33 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
 
         guard !removed.isEmpty else {
             return
+        }
+
+        var didClearScreenshot = false
+        for item in removed where item.history.sourceKind == "SCREENSHOT" {
+            if let sourcePath = item.history.sourcePath {
+                let url = URL(fileURLWithPath: sourcePath)
+                if let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .creationDateKey, .contentModificationDateKey]),
+                   values.isRegularFile == true,
+                   let creationDate = values.creationDate,
+                   let data = try? Data(contentsOf: url) {
+                    let modDate = values.contentModificationDate ?? creationDate
+                    let key = screenshotKey(url: url, data: data, creationDate: creationDate, modificationDate: modDate)
+                    clearedScreenshotKeys.insert(key)
+                    didClearScreenshot = true
+                    continue
+                }
+            }
+            if item.history.id.hasPrefix("SCREENSHOT-") {
+                let key = String(item.history.id.dropFirst("SCREENSHOT-".count))
+                if !key.isEmpty {
+                    clearedScreenshotKeys.insert(key)
+                    didClearScreenshot = true
+                }
+            }
+        }
+        if didClearScreenshot {
+            saveClearedScreenshotKeys()
         }
 
         // Newest deleted item must be the first Undo candidate.
@@ -5385,6 +6010,14 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
             )
 
             lastChangeCount = pasteboard.changeCount
+            let now = Date()
+            if let idx = entries.firstIndex(where: { $0.history.id == entry.id }) {
+                entries[idx].history.lastUsedAt = now
+                if let fIdx = filteredEntries.firstIndex(where: { $0.history.id == entry.id }) {
+                    filteredEntries[fIdx].history.lastUsedAt = now
+                }
+                saveHistory()
+            }
 
             print("[Greyboard] Screenshot restored and verified.")
             return
@@ -5518,17 +6151,1777 @@ private func greyboardStyleGlassButton(_ button: NSButton) {
     }
 }
 
+// MARK: - Chrome-Style Bundles (Clear-All Immune + Touch ID Lock)
+
+struct GreyboardBundleGroup: Codable, Equatable {
+    let id: String
+    var name: String
+    var colorHex: String
+    var entryIDs: [String]
+    var isLocked: Bool
+
+    init(id: String, name: String, colorHex: String, entryIDs: [String], isLocked: Bool = false) {
+        self.id = id
+        self.name = name
+        self.colorHex = colorHex
+        self.entryIDs = entryIDs
+        self.isLocked = isLocked
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, colorHex, entryIDs, isLocked
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        colorHex = try c.decode(String.self, forKey: .colorHex)
+        entryIDs = try c.decode([String].self, forKey: .entryIDs)
+        isLocked = try c.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
+    }
+}
+
+private var greyboardBundleGroups: [GreyboardBundleGroup] = []
+private var greyboardBundlesLoaded: Bool = false
+private var greyboardActiveBundleID: String? = nil
+private var greyboardUnlockedBundleIDs: Set<String> = []
+private weak var greyboardBundleTriggerBtn: NSButton? = nil
+private weak var greyboardBundleDropdownView: NSView? = nil
+private var greyboardBundleClickMonitor: Any? = nil
+
+private let greyboardBundlePalette: [(String, String)] = [
+    ("Sky", "#4A90E2"),
+    ("Mint", "#34C759"),
+    ("Amber", "#FF9F0A"),
+    ("Coral", "#FF453A"),
+    ("Iris", "#9B6BFF"),
+    ("Teal", "#30B0C7")
+]
+
+private func greyboardColorFromHex(_ hex: String) -> NSColor {
+    let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+    var val: UInt64 = 0
+    Scanner(string: cleaned).scanHexInt64(&val)
+    let r = CGFloat((val >> 16) & 0xFF) / 255.0
+    let g = CGFloat((val >> 8) & 0xFF) / 255.0
+    let b = CGFloat(val & 0xFF) / 255.0
+    return NSColor(calibratedRed: r, green: g, blue: b, alpha: 1.0)
+}
+
+extension GreyboardAppDelegate {
+    private var greyboardBundlesFileURL: URL {
+        clipboardFolder.appendingPathComponent("bundles.json", isDirectory: false)
+    }
+
+    func greyboardCloseBundleDropdown() {
+        if let mon = greyboardBundleClickMonitor {
+            NSEvent.removeMonitor(mon)
+            greyboardBundleClickMonitor = nil
+        }
+        greyboardBundleDropdownView?.removeFromSuperview()
+        greyboardBundleDropdownView = nil
+    }
+
+    private var greyboardBundlesBackupURL: URL {
+        greyboardFolder.appendingPathComponent("bundles-backup.json", isDirectory: false)
+    }
+
+    func greyboardLoadBundles(force: Bool = false) {
+        if greyboardBundlesLoaded && !force { return }
+        greyboardBundlesLoaded = true
+        let fm = FileManager.default
+        let primaryExists = fm.fileExists(atPath: greyboardBundlesFileURL.path)
+        if primaryExists,
+           let data = try? Data(contentsOf: greyboardBundlesFileURL),
+           let decoded = try? JSONDecoder().decode([GreyboardBundleGroup].self, from: data) {
+            greyboardBundleGroups = decoded
+            if !fm.fileExists(atPath: greyboardBundlesBackupURL.path) {
+                try? data.write(to: greyboardBundlesBackupURL, options: .atomic)
+            }
+            return
+        }
+        if primaryExists {
+            greyboardRollingBackup(of: greyboardBundlesFileURL, label: "bundles-corrupt")
+            print("[Greyboard] WARNING: bundles.json could not be decoded; backed up and checking mirror.")
+        }
+        if let backupData = try? Data(contentsOf: greyboardBundlesBackupURL),
+           let backupDecoded = try? JSONDecoder().decode([GreyboardBundleGroup].self, from: backupData) {
+            greyboardBundleGroups = backupDecoded
+            if !primaryExists {
+                try? backupData.write(to: greyboardBundlesFileURL, options: .atomic)
+            }
+            print("[Greyboard] Restored \(backupDecoded.count) bundle group(s) from bundles-backup.json.")
+            return
+        }
+        if !primaryExists && greyboardBundleGroups.isEmpty {
+            greyboardBundleGroups = [
+                GreyboardBundleGroup(id: "links", name: "Links", colorHex: "#4A90E2", entryIDs: [], isLocked: false),
+                GreyboardBundleGroup(id: "work", name: "Work", colorHex: "#34C759", entryIDs: [], isLocked: false)
+            ]
+            greyboardSaveBundles()
+        }
+    }
+
+    func greyboardPruneOrphanedFolders(keepRecentBinCount: Int = 25) {
+        var keepIDs = Set(entries.map { $0.history.id })
+        keepIDs.formUnion(greyboardProtectedEntryIDs())
+        keepIDs.formUnion(loadPinnedIDs())
+        for item in clipboardBin.prefix(keepRecentBinCount) {
+            keepIDs.insert(item.id)
+        }
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: clipboardFolder,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        var removedCount = 0
+        for url in items {
+            if url.lastPathComponent == "bundles.json" {
+                continue
+            }
+            guard (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                continue
+            }
+            if !keepIDs.contains(url.lastPathComponent) {
+                try? fm.removeItem(at: url)
+                removedCount += 1
+            }
+        }
+        if removedCount > 0 {
+            print("[Greyboard] Pruned \(removedCount) orphaned clipboard folder(s) from disk.")
+        }
+    }
+
+    func greyboardSaveBundles() {
+        guard let data = try? JSONEncoder().encode(greyboardBundleGroups) else { return }
+        greyboardRollingBackup(of: greyboardBundlesFileURL, label: "bundles")
+        try? data.write(to: greyboardBundlesFileURL, options: .atomic)
+        try? data.write(to: greyboardBundlesBackupURL, options: .atomic)
+    }
+
+    func greyboardAttachBundleDots(to cell: NSView, entryID: String) {
+        greyboardLoadBundles()
+        let groups = greyboardBundleGroups.filter { $0.entryIDs.contains(entryID) }
+        guard !groups.isEmpty else { return }
+        let dotSize: CGFloat = 8
+        let gap: CGFloat = 4
+        for (idx, grp) in groups.prefix(4).enumerated() {
+            let dot = NSView()
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = dotSize / 2.0
+            dot.layer?.backgroundColor = greyboardColorFromHex(grp.colorHex).cgColor
+            dot.layer?.borderWidth = 0.75
+            dot.layer?.borderColor = NSColor.white.withAlphaComponent(0.55).cgColor
+            cell.addSubview(dot)
+            let rightOffset = -(16 + CGFloat(idx) * (dotSize + gap))
+            NSLayoutConstraint.activate([
+                dot.widthAnchor.constraint(equalToConstant: dotSize),
+                dot.heightAnchor.constraint(equalToConstant: dotSize),
+                dot.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: rightOffset),
+                dot.topAnchor.constraint(equalTo: cell.topAnchor, constant: 10)
+            ])
+        }
+    }
+
+    func greyboardProtectedEntryIDs() -> Set<String> {
+        greyboardLoadBundles()
+        var ids = Set<String>()
+        for grp in greyboardBundleGroups {
+            ids.formUnion(grp.entryIDs)
+        }
+        return ids
+    }
+
+    func greyboardRefreshBundleBar() {
+        guard let trigger = greyboardBundleTriggerBtn else { return }
+        greyboardLoadBundles()
+        trigger.subviews.forEach { $0.removeFromSuperview() }
+
+        let activeGrp = greyboardBundleGroups.first(where: { $0.id == greyboardActiveBundleID })
+        let title = activeGrp?.name ?? "Recents"
+        let accent = activeGrp.map { greyboardColorFromHex($0.colorHex) }
+        let isLocked = activeGrp?.isLocked ?? false
+
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let textW = (title as NSString).size(withAttributes: [.font: font]).width
+        let leftPad: CGFloat = accent != nil ? 18 : 10
+        let lockW: CGFloat = isLocked ? 14 : 0
+        let chevronW: CGFloat = 14
+        let btnW = min(156, max(88, ceil(leftPad + textW + 10 + lockW + chevronW + 10)))
+
+        trigger.frame.size.width = btnW
+        trigger.isBordered = false
+        trigger.wantsLayer = true
+        trigger.layer?.cornerRadius = trigger.frame.height / 2.0
+        trigger.layer?.borderWidth = 1.0
+        let tint = accent ?? NSColor.white
+        trigger.layer?.backgroundColor = (accent != nil ? tint.withAlphaComponent(0.24) : NSColor.white.withAlphaComponent(0.10)).cgColor
+        trigger.layer?.borderColor = (accent != nil ? tint.withAlphaComponent(0.80) : NSColor.white.withAlphaComponent(0.22)).cgColor
+        trigger.title = ""
+        GreyboardTheme.applyGlassPillSheen(to: trigger)
+
+        if let acc = accent {
+            let dot = NSView(frame: NSRect(x: 7, y: round((trigger.frame.height - 7) / 2.0), width: 7, height: 7))
+            dot.wantsLayer = true
+            dot.layer?.cornerRadius = 3.5
+            dot.layer?.backgroundColor = acc.cgColor
+            trigger.addSubview(dot)
+        }
+
+        let maxLblW = max(36, btnW - leftPad - lockW - chevronW - 8)
+        let lblW = min(ceil(textW) + 8, maxLblW)
+        let lbl = NSTextField(labelWithString: title)
+        lbl.font = font
+        lbl.lineBreakMode = .byTruncatingTail
+        lbl.textColor = NSColor.white.withAlphaComponent(0.95)
+        lbl.frame = NSRect(x: leftPad, y: round((trigger.frame.height - 15) / 2.0), width: lblW, height: 15)
+        trigger.addSubview(lbl)
+
+        var cursorX = leftPad + ceil(textW) + 5
+        if isLocked, let lockImg = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Locked") {
+            let iv = NSImageView(frame: NSRect(x: cursorX, y: round((trigger.frame.height - 11) / 2.0), width: 10, height: 11))
+            iv.image = lockImg
+            iv.contentTintColor = NSColor.white.withAlphaComponent(0.85)
+            trigger.addSubview(iv)
+            cursorX += 13
+        }
+
+        if let chevImg = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "Bundles") {
+            let chev = NSImageView(frame: NSRect(x: cursorX + 1, y: round((trigger.frame.height - 11) / 2.0), width: 10, height: 11))
+            chev.image = chevImg
+            chev.contentTintColor = NSColor.white.withAlphaComponent(0.85)
+            trigger.addSubview(chev)
+        }
+    }
+
+    @objc func greyboardToggleBundleDropdown(_ sender: NSButton) {
+        if greyboardBundleDropdownView != nil {
+            greyboardCloseBundleDropdown()
+            return
+        }
+        guard let host = sender.superview else { return }
+        greyboardLoadBundles()
+
+        let existingIDs = Set(entries.map { $0.history.id })
+        let padX: CGFloat = 10
+        let cardW = host.bounds.width - (padX * 2)
+        let maxW = cardW - 16
+        let pillH: CGFloat = 21
+        var rows: [[NSView]] = [[]]
+
+        func makeCapsule(title: String, accent: NSColor?, active: Bool, locked: Bool, tag: Int, action: Selector, symbolName: String? = nil) -> NSButton {
+            let font = NSFont.systemFont(ofSize: 11, weight: active ? .semibold : .medium)
+            let textW = title.isEmpty ? 0 : (title as NSString).size(withAttributes: [.font: font]).width
+            let dotPad: CGFloat = accent != nil ? 12 : 0
+            let lockPad: CGFloat = locked ? 12 : 0
+            let symPad: CGFloat = symbolName != nil ? 12 : 0
+            let w: CGFloat = title.isEmpty ? 24 : ceil(textW + dotPad + lockPad + symPad + 16)
+
+            let btn = NSButton(frame: NSRect(x: 0, y: 0, width: w, height: pillH))
+            btn.isBordered = false
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = pillH / 2.0
+            btn.layer?.borderWidth = 1.0
+            let tint = accent ?? NSColor.white
+            btn.layer?.backgroundColor = (active ? tint.withAlphaComponent(0.28) : NSColor.white.withAlphaComponent(0.08)).cgColor
+            btn.layer?.borderColor = (active ? tint.withAlphaComponent(0.85) : NSColor.white.withAlphaComponent(0.18)).cgColor
+            btn.title = ""
+            btn.tag = tag
+            btn.target = self
+            btn.action = action
+
+            var cx: CGFloat = 7
+            if let acc = accent {
+                let dot = NSView(frame: NSRect(x: cx, y: 7, width: 7, height: 7))
+                dot.wantsLayer = true
+                dot.layer?.cornerRadius = 3.5
+                dot.layer?.backgroundColor = acc.cgColor
+                btn.addSubview(dot)
+                cx += 10
+            }
+            if let sym = symbolName, let img = NSImage(systemSymbolName: sym, accessibilityDescription: nil) {
+                let iv = NSImageView(frame: NSRect(x: title.isEmpty ? 6.5 : cx, y: 5, width: 11, height: 11))
+                iv.image = img
+                iv.contentTintColor = NSColor.white.withAlphaComponent(0.92)
+                btn.addSubview(iv)
+                cx += 13
+            }
+            if !title.isEmpty {
+                let lbl = NSTextField(labelWithString: title)
+                lbl.font = font
+                lbl.textColor = NSColor.white.withAlphaComponent(active ? 0.98 : 0.86)
+                lbl.frame = NSRect(x: cx, y: 3, width: ceil(textW) + 4, height: 15)
+                btn.addSubview(lbl)
+                cx += ceil(textW) + 4
+            }
+            if locked, let lockImg = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "Locked") {
+                let iv = NSImageView(frame: NSRect(x: cx, y: 5, width: 9, height: 10))
+                iv.image = lockImg
+                iv.contentTintColor = NSColor.white.withAlphaComponent(0.82)
+                btn.addSubview(iv)
+            }
+            return btn
+        }
+
+        var pills: [NSButton] = []
+        pills.append(makeCapsule(title: "Recents", accent: nil, active: greyboardActiveBundleID == nil, locked: false, tag: -1, action: #selector(greyboardSelectBundleChip(_:))))
+
+        for (i, grp) in greyboardBundleGroups.enumerated() {
+            let count = grp.entryIDs.filter { existingIDs.contains($0) }.count
+            let label = count > 0 ? "\(grp.name) (\(count))" : grp.name
+            let pill = makeCapsule(
+                title: label,
+                accent: greyboardColorFromHex(grp.colorHex),
+                active: greyboardActiveBundleID == grp.id,
+                locked: grp.isLocked,
+                tag: i,
+                action: #selector(greyboardSelectBundleChip(_:))
+            )
+            let ctxMenu = NSMenu()
+            let clearItem = NSMenuItem(
+                title: "Clear Contents",
+                action: #selector(greyboardClearBundleContents(_:)),
+                keyEquivalent: ""
+            )
+            clearItem.target = self
+            clearItem.representedObject = grp.id
+            ctxMenu.addItem(clearItem)
+
+            let deleteItem = NSMenuItem(
+                title: "Delete Bundle",
+                action: #selector(greyboardDeleteBundle(_:)),
+                keyEquivalent: ""
+            )
+            deleteItem.target = self
+            deleteItem.representedObject = grp.id
+            ctxMenu.addItem(deleteItem)
+
+            pill.menu = ctxMenu
+            pills.append(pill)
+        }
+
+        // + (New Bundle) and Lock icon right beside it
+        pills.append(makeCapsule(title: "", accent: nil, active: false, locked: false, tag: -2, action: #selector(greyboardPromptNewBundle), symbolName: "plus"))
+        pills.append(makeCapsule(title: "", accent: nil, active: false, locked: false, tag: -3, action: #selector(greyboardPromptNewLockedBundle), symbolName: "lock.fill"))
+
+        // Flow layout aligned to the board width
+        var curRowW: CGFloat = 0
+        for p in pills {
+            let pw = p.frame.width
+            if curRowW > 0 && curRowW + 6 + pw > maxW {
+                rows.append([p])
+                curRowW = pw
+            } else {
+                rows[rows.count - 1].append(p)
+                curRowW = curRowW == 0 ? pw : curRowW + 6 + pw
+            }
+        }
+
+        let totalH = CGFloat(rows.count) * (pillH + 6) + 12
+        let cardY = max(8, sender.frame.minY - 4 - totalH)
+        let card = NSView(frame: NSRect(x: padX, y: cardY, width: cardW, height: totalH))
+        card.wantsLayer = true
+        card.layer?.cornerRadius = 12
+        card.layer?.cornerCurve = .continuous
+        card.layer?.masksToBounds = true
+        card.layer?.backgroundColor = NSColor(calibratedWhite: 1.0, alpha: 0.08).cgColor
+        card.layer?.borderWidth = 0.5
+        card.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: card.bounds)
+            glass.style = .regular
+            glass.cornerRadius = 12
+            glass.tintColor = NSColor.black.withAlphaComponent(0.14)
+            glass.autoresizingMask = [.width, .height]
+            card.addSubview(glass)
+        } else {
+            let fx = NSVisualEffectView(frame: card.bounds)
+            fx.material = .hudWindow
+            fx.blendingMode = .withinWindow
+            fx.state = .active
+            fx.autoresizingMask = [.width, .height]
+            card.addSubview(fx)
+        }
+        #else
+        do {
+            let fx = NSVisualEffectView(frame: card.bounds)
+            fx.material = .hudWindow
+            fx.blendingMode = .withinWindow
+            fx.state = .active
+            fx.autoresizingMask = [.width, .height]
+            card.addSubview(fx)
+        }
+        #endif
+
+        var y = totalH - 9 - pillH
+        for row in rows {
+            var x: CGFloat = 8
+            for p in row {
+                p.frame.origin = NSPoint(x: x, y: y)
+                card.addSubview(p)
+                x += p.frame.width + 6
+            }
+            y -= (pillH + 6)
+        }
+
+        host.addSubview(card)
+        greyboardBundleDropdownView = card
+        greyboardBundleClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self, weak card, weak sender] ev in
+            guard let self, let card else { return ev }
+            let locInHost = host.convert(ev.locationInWindow, from: nil)
+            let insideCard = card.frame.contains(locInHost)
+            let insideTrigger = sender?.frame.contains(locInHost) ?? false
+            if !insideCard && !insideTrigger {
+                self.greyboardCloseBundleDropdown()
+            }
+            return ev
+        }
+    }
+
+    private func greyboardAuthenticateBundle(name: String, actionDesc: String = "Unlock", completion: @escaping (Bool) -> Void) {
+        let ctx = LAContext()
+        var err: NSError?
+        let reason = "\(actionDesc) \(name) bundle in Greyboard"
+        if ctx.canEvaluatePolicy(.deviceOwnerAuthentication, error: &err) {
+            ctx.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { ok, _ in
+                DispatchQueue.main.async {
+                    completion(ok)
+                }
+            }
+        } else {
+            completion(false)
+        }
+    }
+
+    @objc func greyboardSelectBundleChip(_ sender: NSButton) {
+        greyboardCloseBundleDropdown()
+
+        if sender.tag == -1 {
+            greyboardActiveBundleID = nil
+            applyFilter()
+            greyboardRefreshBundleBar()
+            return
+        }
+
+        guard sender.tag >= 0 && sender.tag < greyboardBundleGroups.count else { return }
+        let grp = greyboardBundleGroups[sender.tag]
+
+        if greyboardActiveBundleID == grp.id {
+            greyboardActiveBundleID = nil
+            applyFilter()
+            greyboardRefreshBundleBar()
+            return
+        }
+
+        if grp.isLocked && !greyboardUnlockedBundleIDs.contains(grp.id) {
+            greyboardAuthenticateBundle(name: grp.name, actionDesc: "Unlock") { [weak self] ok in
+                guard let self, ok else { return }
+                greyboardUnlockedBundleIDs.insert(grp.id)
+                self.showingPinned = false
+                greyboardActiveBundleID = grp.id
+                self.applyFilter()
+                self.greyboardRefreshBundleBar()
+            }
+            return
+        }
+
+        showingPinned = false
+        greyboardActiveBundleID = grp.id
+        applyFilter()
+        greyboardRefreshBundleBar()
+    }
+
+    @objc func greyboardPromptNewBundle() {
+        greyboardCloseBundleDropdown()
+        greyboardPresentBundleCreator(defaultLocked: false)
+    }
+
+    @objc func greyboardPromptNewLockedBundle() {
+        greyboardCloseBundleDropdown()
+        greyboardPresentBundleCreator(defaultLocked: true)
+    }
+
+    private func greyboardPresentBundleCreator(defaultLocked: Bool) {
+        greyboardLoadBundles()
+        let alert = NSAlert()
+        alert.messageText = defaultLocked ? "New Locked Bundle" : "New Bundle"
+        alert.informativeText = "Name your bundle and pick a color."
+        alert.addButton(withTitle: "Create")
+        alert.addButton(withTitle: "Cancel")
+
+        let acc = NSView(frame: NSRect(x: 0, y: 0, width: 250, height: 82))
+        let input = NSTextField(frame: NSRect(x: 0, y: 56, width: 250, height: 24))
+        input.placeholderString = defaultLocked ? "e.g. Vault, Passwords" : "e.g. Research Links, Commands"
+        acc.addSubview(input)
+
+        let colorPop = NSPopUpButton(frame: NSRect(x: 0, y: 26, width: 250, height: 24), pullsDown: false)
+        for (cname, chex) in greyboardBundlePalette {
+            let item = NSMenuItem(title: cname, action: nil, keyEquivalent: "")
+            let swatch = NSImage(size: NSSize(width: 10, height: 10))
+            swatch.lockFocus()
+            greyboardColorFromHex(chex).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 1, y: 1, width: 8, height: 8)).fill()
+            swatch.unlockFocus()
+            item.image = swatch
+            colorPop.menu?.addItem(item)
+        }
+        colorPop.selectItem(at: greyboardBundleGroups.count % greyboardBundlePalette.count)
+        acc.addSubview(colorPop)
+
+        let lockCheck = NSButton(checkboxWithTitle: "Lock with Touch ID / Password", target: nil, action: nil)
+        lockCheck.frame = NSRect(x: 0, y: 2, width: 250, height: 20)
+        lockCheck.state = defaultLocked ? .on : .off
+        acc.addSubview(lockCheck)
+
+        alert.accessoryView = acc
+        alert.window.initialFirstResponder = input
+
+        if alert.runModal() == .alertFirstButtonReturn {
+            let trimmed = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let colorIdx = max(0, min(greyboardBundlePalette.count - 1, colorPop.indexOfSelectedItem))
+            let locked = (lockCheck.state == .on)
+            let grp = GreyboardBundleGroup(
+                id: UUID().uuidString,
+                name: trimmed,
+                colorHex: greyboardBundlePalette[colorIdx].1,
+                entryIDs: [],
+                isLocked: locked
+            )
+            greyboardBundleGroups.append(grp)
+            if locked {
+                greyboardUnlockedBundleIDs.insert(grp.id)
+            }
+            greyboardActiveBundleID = grp.id
+            greyboardSaveBundles()
+            applyFilter()
+            greyboardRefreshBundleBar()
+        }
+    }
+
+    func greyboardAssignEntry(_ entryID: String, toBundleID bundleID: String, toggle: Bool = true) {
+        greyboardLoadBundles()
+        guard let idx = greyboardBundleGroups.firstIndex(where: { $0.id == bundleID }) else { return }
+        if let existing = greyboardBundleGroups[idx].entryIDs.firstIndex(of: entryID) {
+            if toggle {
+                greyboardBundleGroups[idx].entryIDs.remove(at: existing)
+            }
+        } else {
+            greyboardBundleGroups[idx].entryIDs.append(entryID)
+        }
+        greyboardSaveBundles()
+        applyFilter()
+        greyboardRefreshBundleBar()
+    }
+
+    func greyboardMatchesActiveBundle(_ entry: ClipboardHistoryEntry) -> Bool {
+        greyboardLoadBundles()
+        if let activeID = greyboardActiveBundleID {
+            guard let grp = greyboardBundleGroups.first(where: { $0.id == activeID }) else { return false }
+            if grp.isLocked && !greyboardUnlockedBundleIDs.contains(grp.id) {
+                return false
+            }
+            return grp.entryIDs.contains(entry.id)
+        }
+        // In "Recents" view, keep locked-bundle entries hidden until that locked bundle is opened
+        for grp in greyboardBundleGroups where grp.isLocked && !greyboardUnlockedBundleIDs.contains(grp.id) {
+            if grp.entryIDs.contains(entry.id) {
+                return false
+            }
+        }
+        return true
+    }
+
+    func greyboardAppendBundleMenuItems(to menu: NSMenu, forEntry entry: ClipboardHistoryEntry) {
+        greyboardLoadBundles()
+        let sep = NSMenuItem.separator()
+        sep.tag = 9901
+        menu.addItem(sep)
+
+        let header = NSMenuItem(title: "Bundles", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        header.tag = 9901
+        menu.addItem(header)
+
+        for grp in greyboardBundleGroups {
+            let isMember = grp.entryIDs.contains(entry.id)
+            let lockSuffix = grp.isLocked ? " 🔒" : ""
+            let title = isMember ? "✓ \(grp.name)\(lockSuffix)" : "Add to \(grp.name)\(lockSuffix)"
+            let item = NSMenuItem(title: title, action: #selector(greyboardMenuToggleBundle(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = 9901
+            item.representedObject = ["entryID": entry.id, "bundleID": grp.id]
+            let swatch = NSImage(size: NSSize(width: 10, height: 10))
+            swatch.lockFocus()
+            greyboardColorFromHex(grp.colorHex).setFill()
+            NSBezierPath(ovalIn: NSRect(x: 1, y: 1, width: 8, height: 8)).fill()
+            swatch.unlockFocus()
+            item.image = swatch
+            menu.addItem(item)
+        }
+
+        let newItem = NSMenuItem(title: "+ New Bundle…", action: #selector(greyboardPromptNewBundle), keyEquivalent: "")
+        newItem.target = self
+        newItem.tag = 9901
+        menu.addItem(newItem)
+
+        let newLockedItem = NSMenuItem(title: "🔒 New Locked Bundle…", action: #selector(greyboardPromptNewLockedBundle), keyEquivalent: "")
+        newLockedItem.target = self
+        newLockedItem.tag = 9901
+        menu.addItem(newLockedItem)
+    }
+
+    @objc private func greyboardMenuToggleBundle(_ sender: NSMenuItem) {
+        guard let info = sender.representedObject as? [String: String],
+              let entryID = info["entryID"],
+              let bundleID = info["bundleID"] else { return }
+        greyboardAssignEntry(entryID, toBundleID: bundleID, toggle: true)
+    }
+
+    @objc private func greyboardClearBundleContents(_ sender: NSMenuItem) {
+        guard let bundleID = sender.representedObject as? String else { return }
+        greyboardLoadBundles()
+        guard let idx = greyboardBundleGroups.firstIndex(where: { $0.id == bundleID }) else { return }
+        let grp = greyboardBundleGroups[idx]
+        let performClear = { [weak self] in
+            guard let self else { return }
+            self.greyboardLoadBundles()
+            guard let curIdx = greyboardBundleGroups.firstIndex(where: { $0.id == bundleID }) else { return }
+            greyboardBundleGroups[curIdx].entryIDs.removeAll()
+            self.greyboardSaveBundles()
+            self.greyboardCloseBundleDropdown()
+            self.applyFilter()
+            self.greyboardRefreshBundleBar()
+        }
+        if grp.isLocked {
+            greyboardAuthenticateBundle(name: grp.name, actionDesc: "Clear contents of") { ok in
+                if ok { performClear() }
+            }
+        } else {
+            performClear()
+        }
+    }
+
+    @objc private func greyboardDeleteBundle(_ sender: NSMenuItem) {
+        guard let bundleID = sender.representedObject as? String else { return }
+        greyboardLoadBundles()
+        guard let grp = greyboardBundleGroups.first(where: { $0.id == bundleID }) else { return }
+        let performDelete = { [weak self] in
+            guard let self else { return }
+            self.greyboardLoadBundles()
+            greyboardBundleGroups.removeAll { $0.id == bundleID }
+            greyboardUnlockedBundleIDs.remove(bundleID)
+            if greyboardActiveBundleID == bundleID {
+                greyboardActiveBundleID = nil
+            }
+            self.greyboardSaveBundles()
+            self.greyboardCloseBundleDropdown()
+            self.applyFilter()
+            self.greyboardRefreshBundleBar()
+        }
+        if grp.isLocked {
+            greyboardAuthenticateBundle(name: grp.name, actionDesc: "Delete") { ok in
+                if ok { performDelete() }
+            }
+        } else {
+            performDelete()
+        }
+    }
+}
+
+final class GreyboardThinScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+    override class func scrollerWidth(for controlSize: NSControl.ControlSize, scrollerStyle: NSScroller.Style) -> CGFloat {
+        return 4.0
+    }
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
+    override func drawKnob() {
+        let insetRect = rect(for: .knob).insetBy(dx: 0.75, dy: 2)
+        guard insetRect.width > 0, insetRect.height > 0 else { return }
+        let path = NSBezierPath(roundedRect: insetRect, xRadius: insetRect.width / 2.0, yRadius: insetRect.width / 2.0)
+        NSColor.white.withAlphaComponent(0.32).setFill()
+        path.fill()
+    }
+}
+
 // MARK: - Launch
 
-let app =
-    NSApplication.shared
+@main
+enum GreyboardMainEntry {
+    static func main() {
+        let app =
+            NSApplication.shared
+        
+        let delegate =
+            GreyboardAppDelegate()
+        
+        app.delegate =
+            delegate
+        
+        app.setActivationPolicy(.regular)
+        
+        app.run()
+    }
+}
 
-let delegate =
-    GreyboardAppDelegate()
 
-app.delegate =
-    delegate
+// ============================================================
+// GREYBOARD LIQUID GLASS SCREENSCAN (NSPanel + VisionKit + QR)
+// ============================================================
 
-app.setActivationPolicy(.regular)
 
-app.run()
+private var greyboardCaptureShortcutMonitor: Any?
+private var greyboardHelperProcess: Process?
+
+extension GreyboardAppDelegate {
+
+    func greyboardInstallCaptureShortcutIfNeeded() {
+        guard greyboardCaptureShortcutMonitor == nil else { return }
+        greyboardCaptureShortcutMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let mods = event.modifierFlags.intersection([.control, .shift, .command, .option])
+            if mods == [.control, .shift], event.charactersIgnoringModifiers?.lowercased() == "j" {
+                DispatchQueue.main.async {
+                    self?.greyboardStartScreenLensCapture()
+                }
+            }
+        }
+    }
+
+    private func greyboardLaunchScreenScanHelper(arguments: [String]) {
+        if let running = greyboardHelperProcess, running.isRunning {
+            return
+        }
+        guard let helperURL = Bundle.main.executableURL?
+            .deletingLastPathComponent()
+            .appendingPathComponent("GreyboardScreenScanHelper"),
+            FileManager.default.isExecutableFile(atPath: helperURL.path) else {
+            NSSound.beep()
+            return
+        }
+        let proc = Process()
+        proc.executableURL = helperURL
+        proc.arguments = arguments
+        proc.terminationHandler = { _ in
+            DispatchQueue.main.async {
+                greyboardHelperProcess = nil
+            }
+        }
+        do {
+            try proc.run()
+            greyboardHelperProcess = proc
+        } catch {
+            NSSound.beep()
+        }
+    }
+
+    @objc func greyboardStartScreenLensCapture() {
+        greyboardCloseSettingsPopup()
+        greyboardInstallCaptureShortcutIfNeeded()
+        window?.orderOut(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self = self else { return }
+            let args = self.greyboardScanAnimationEnabled() ? ["--scan"] : ["--scan", "--no-scan-animation"]
+            self.greyboardLaunchScreenScanHelper(arguments: args)
+        }
+    }
+
+    private func greyboardLoadFullCGImage(forEntryID id: String) -> CGImage? {
+        guard let entry = entries.first(where: { $0.history.id == id }) else { return nil }
+        if entry.history.sourceKind == "SCREENSHOT", let path = entry.history.sourcePath {
+            let url = URL(fileURLWithPath: path)
+            if let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
+                return CGImageSourceCreateImageAtIndex(src, 0, nil)
+            }
+        }
+        let folder = clipboardFolder.appendingPathComponent(id)
+        let recordURL = folder.appendingPathComponent("record.json")
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let data = try? Data(contentsOf: recordURL),
+           let record = try? decoder.decode(ClipboardRecord.self, from: data) {
+            for item in record.items {
+                for rep in item.representations {
+                    let t = rep.type.lowercased()
+                    let ext = (rep.fileName as NSString).pathExtension.lowercased()
+                    let isImg = t == "public.png" || t == "public.tiff" || t == "public.jpeg"
+                        || t == "public.heic" || t == "public.heif" || t == "public.webp"
+                        || t == "org.webmproject.webp" || t == "com.compuserve.gif"
+                        || t == "public.bmp" || t == "public.jpeg-2000"
+                        || ["png", "jpg", "jpeg", "tiff", "tif", "heic", "heif", "webp", "gif", "bmp"].contains(ext)
+                    if isImg {
+                        let fileURL = folder.appendingPathComponent(rep.fileName)
+                        if let src = CGImageSourceCreateWithURL(fileURL as CFURL, nil),
+                           let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                            return cg
+                        }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    @objc func greyboardContextAnnotateImage(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let cg = greyboardLoadFullCGImage(forEntryID: id) else {
+            NSSound.beep()
+            return
+        }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        guard let png = rep.representation(using: .png, properties: [:]) else { return }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("greyboard-annotate-\(UUID().uuidString).png")
+        try? png.write(to: tmp)
+        window?.orderOut(nil)
+        greyboardLaunchScreenScanHelper(arguments: ["--annotate", tmp.path])
+    }
+
+    @objc func greyboardContextSearchGoogleLens(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let cg = greyboardLoadFullCGImage(forEntryID: id) else {
+            NSSound.beep()
+            return
+        }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        if let png = rep.representation(using: .png, properties: [:]) {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setData(png, forType: .png)
+        }
+        if let url = URL(string: "https://lens.google.com/") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+
+
+// =========================================================================
+// Settings Gear Popup, macOS 27 Liquid Glass Toggle & Link Browser Silhouette
+// =========================================================================
+
+final class GreyboardLiquidGlassToggle: NSControl {
+    var isOn: Bool {
+        didSet {
+            if oldValue != isOn {
+                updateAppearance(animated: false)
+            }
+        }
+    }
+    var activeTint: NSColor
+    var onToggle: ((Bool) -> Void)?
+
+    private let trackLayer = CALayer()
+    private let trackTopSheen = CAGradientLayer()
+    private let trackBorderLayer = CALayer()
+    private let knobLayer = CALayer()
+    private let knobGlassFill = CAGradientLayer()
+    private let knobTopSpecular = CAGradientLayer()
+    private let knobBottomCaustic = CAGradientLayer()
+
+    private var isPressed = false
+    private var isDragging = false
+    private var dragStartPoint: NSPoint = .zero
+    private var dragStartKnobX: CGFloat = 0
+    private var previewOn: Bool = false
+
+    // Exact macOS 27 proportions (scaled from Apple's 54x24 track / 32x20 pill knob)
+    private let trackInset: CGFloat = 2.0
+    private var restKnobSize: CGSize {
+        let h = max(12, bounds.height - trackInset * 2.0)
+        return CGSize(width: round(h * 1.66), height: h)
+    }
+    private var lensKnobSize: CGSize {
+        let rest = restKnobSize
+        return CGSize(width: rest.width + 5.0, height: rest.height + 6.0)
+    }
+
+    init(
+        frame: NSRect = NSRect(x: 0, y: 0, width: 48, height: 21),
+        isOn: Bool = true,
+        activeTint: NSColor = NSColor(srgbRed: 0.188, green: 0.820, blue: 0.345, alpha: 0.96)
+    ) {
+        self.isOn = isOn
+        self.previewOn = isOn
+        self.activeTint = activeTint
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        setupLayers()
+        updateAppearance(animated: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setOn(_ value: Bool, animated: Bool) {
+        guard isOn != value else { return }
+        isOn = value
+        previewOn = value
+        updateAppearance(animated: animated)
+    }
+
+    private func setupLayers() {
+        guard let root = layer else { return }
+
+        trackLayer.frame = bounds
+        trackLayer.cornerRadius = bounds.height * 0.5
+        trackLayer.cornerCurve = .continuous
+        trackLayer.masksToBounds = true
+        root.addSublayer(trackLayer)
+
+        trackTopSheen.frame = CGRect(x: 1, y: bounds.height * 0.5, width: bounds.width - 2, height: bounds.height * 0.5)
+        trackTopSheen.colors = [
+            NSColor.white.withAlphaComponent(0.14).cgColor,
+            NSColor.clear.cgColor
+        ]
+        trackTopSheen.startPoint = CGPoint(x: 0.5, y: 1.0)
+        trackTopSheen.endPoint = CGPoint(x: 0.5, y: 0.0)
+        trackLayer.addSublayer(trackTopSheen)
+
+        trackBorderLayer.frame = bounds
+        trackBorderLayer.cornerRadius = bounds.height * 0.5
+        trackBorderLayer.cornerCurve = .continuous
+        trackBorderLayer.borderWidth = 0.6
+        trackBorderLayer.backgroundColor = NSColor.clear.cgColor
+        root.addSublayer(trackBorderLayer)
+
+        knobLayer.cornerCurve = .continuous
+        knobLayer.masksToBounds = false
+        knobLayer.shadowColor = NSColor.black.cgColor
+        root.addSublayer(knobLayer)
+
+        knobGlassFill.cornerCurve = .continuous
+        knobGlassFill.masksToBounds = true
+        knobGlassFill.startPoint = CGPoint(x: 0.5, y: 1.0)
+        knobGlassFill.endPoint = CGPoint(x: 0.5, y: 0.0)
+        knobLayer.addSublayer(knobGlassFill)
+
+        knobTopSpecular.startPoint = CGPoint(x: 0.5, y: 1.0)
+        knobTopSpecular.endPoint = CGPoint(x: 0.5, y: 0.0)
+        knobTopSpecular.colors = [
+            NSColor.white.withAlphaComponent(0.76).cgColor,
+            NSColor.white.withAlphaComponent(0.0).cgColor
+        ]
+        knobGlassFill.addSublayer(knobTopSpecular)
+
+        knobBottomCaustic.startPoint = CGPoint(x: 0.5, y: 0.0)
+        knobBottomCaustic.endPoint = CGPoint(x: 0.5, y: 1.0)
+        knobBottomCaustic.colors = [
+            NSColor.white.withAlphaComponent(0.32).cgColor,
+            NSColor.clear.cgColor
+        ]
+        knobGlassFill.addSublayer(knobBottomCaustic)
+    }
+
+    private func restX(for on: Bool) -> CGFloat {
+        let w = restKnobSize.width
+        return on ? (bounds.width - trackInset - w) : trackInset
+    }
+
+    private func knobFrame(on: Bool, pressed: Bool, customX: CGFloat? = nil) -> CGRect {
+        let size = pressed ? lensKnobSize : restKnobSize
+        let y = (bounds.height - size.height) * 0.5
+        if let cx = customX {
+            let minX = trackInset - 2.5
+            let maxX = bounds.width - trackInset - size.width + 2.5
+            return CGRect(x: min(maxX, max(minX, cx)), y: y, width: size.width, height: size.height)
+        }
+        let x: CGFloat = on
+            ? (bounds.width - trackInset - size.width + (pressed ? 2.5 : 0.0))
+            : (trackInset - (pressed ? 2.5 : 0.0))
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
+    }
+
+    private func updateAppearance(animated: Bool, customX: CGFloat? = nil) {
+        let visualOn = isDragging ? previewOn : isOn
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        CATransaction.setAnimationDuration(animated ? 0.24 : 0.0)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 1.22, 0.36, 1.0))
+
+        if visualOn {
+            trackLayer.backgroundColor = activeTint.cgColor
+            trackBorderLayer.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        } else {
+            trackLayer.backgroundColor = NSColor.white.withAlphaComponent(0.17).cgColor
+            trackBorderLayer.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        }
+
+        let kf = knobFrame(on: visualOn, pressed: isPressed, customX: customX)
+        knobLayer.frame = kf
+        knobLayer.cornerRadius = kf.height * 0.5
+
+        knobGlassFill.frame = CGRect(origin: .zero, size: kf.size)
+        knobGlassFill.cornerRadius = kf.height * 0.5
+
+        if isPressed {
+            // macOS 27 pressed Liquid Glass droplet: crystal-clear interior + dual specular rim
+            knobLayer.backgroundColor = NSColor.clear.cgColor
+            knobLayer.borderWidth = 1.15
+            knobLayer.borderColor = NSColor.white.withAlphaComponent(0.86).cgColor
+            knobLayer.shadowOffset = CGSize(width: 0, height: -2.0)
+            knobLayer.shadowRadius = 6.0
+            knobLayer.shadowOpacity = 0.34
+
+            knobGlassFill.colors = [
+                NSColor.white.withAlphaComponent(0.28).cgColor,
+                NSColor.white.withAlphaComponent(0.08).cgColor,
+                NSColor.white.withAlphaComponent(0.20).cgColor
+            ]
+            knobGlassFill.locations = [0.0, 0.52, 1.0]
+            knobTopSpecular.isHidden = false
+            knobBottomCaustic.isHidden = false
+            knobTopSpecular.frame = CGRect(x: 2.5, y: kf.height * 0.52, width: kf.width - 5.0, height: kf.height * 0.42)
+            knobTopSpecular.cornerRadius = knobTopSpecular.bounds.height * 0.5
+            knobBottomCaustic.frame = CGRect(x: 3.0, y: 1.0, width: kf.width - 6.0, height: kf.height * 0.28)
+            knobBottomCaustic.cornerRadius = knobBottomCaustic.bounds.height * 0.5
+        } else {
+            // Resting state: pure crisp white Apple stadium pill with soft elevation shadow
+            knobLayer.backgroundColor = NSColor.white.cgColor
+            knobLayer.borderWidth = 0.4
+            knobLayer.borderColor = NSColor.white.withAlphaComponent(0.95).cgColor
+            knobLayer.shadowOffset = CGSize(width: 0, height: -1.4)
+            knobLayer.shadowRadius = 2.8
+            knobLayer.shadowOpacity = 0.28
+
+            knobGlassFill.colors = [
+                NSColor.white.cgColor,
+                NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
+            ]
+            knobGlassFill.locations = [0.0, 1.0]
+            knobTopSpecular.isHidden = true
+            knobBottomCaustic.isHidden = true
+        }
+
+        CATransaction.commit()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStartPoint = convert(event.locationInWindow, from: nil)
+        isPressed = true
+        isDragging = false
+        previewOn = isOn
+        dragStartKnobX = knobFrame(on: isOn, pressed: true).origin.x
+        updateAppearance(animated: true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isPressed else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        let dx = pt.x - dragStartPoint.x
+        if abs(dx) > 2.5 {
+            isDragging = true
+        }
+        if isDragging {
+            let targetX = dragStartKnobX + dx
+            let knobMid = targetX + lensKnobSize.width * 0.5
+            previewOn = knobMid >= bounds.midX
+            updateAppearance(animated: false, customX: targetX)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let oldValue = isOn
+        let wasDragging = isDragging
+        isPressed = false
+        isDragging = false
+
+        if wasDragging {
+            isOn = previewOn
+        } else if bounds.insetBy(dx: -8, dy: -8).contains(pt) {
+            isOn.toggle()
+        }
+        previewOn = isOn
+        updateAppearance(animated: true)
+        if isOn != oldValue {
+            onToggle?(isOn)
+        }
+    }
+}
+
+// Reusable macOS 27 Liquid Glass Slider (ready for v3 controls)
+final class GreyboardLiquidGlassSlider: NSControl {
+    var minValue: Double
+    var maxValue: Double
+    var value: Double {
+        didSet {
+            let clamped = min(maxValue, max(minValue, value))
+            if value != clamped { value = clamped; return }
+            updateLayout(animated: false)
+        }
+    }
+    var activeTint: NSColor
+    var onValueChanged: ((Double) -> Void)?
+
+    private let trackBg = CALayer()
+    private let trackFill = CALayer()
+    private let thumbLayer = CALayer()
+    private let thumbGlass = CAGradientLayer()
+    private let thumbTopSpecular = CAGradientLayer()
+    private var isPressed = false
+
+    private let trackHeight: CGFloat = 5.0
+    private let restThumbSize = CGSize(width: 26, height: 15)
+    private let lensThumbSize = CGSize(width: 32, height: 21)
+
+    init(
+        frame: NSRect = NSRect(x: 0, y: 0, width: 160, height: 24),
+        minValue: Double = 0,
+        maxValue: Double = 1,
+        value: Double = 0.5,
+        activeTint: NSColor = NSColor(srgbRed: 0.039, green: 0.518, blue: 1.0, alpha: 0.96)
+    ) {
+        self.minValue = minValue
+        self.maxValue = maxValue
+        self.value = min(maxValue, max(minValue, value))
+        self.activeTint = activeTint
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        setupLayers()
+        updateLayout(animated: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var fraction: CGFloat {
+        let span = max(0.0001, maxValue - minValue)
+        return CGFloat((value - minValue) / span)
+    }
+
+    private func setupLayers() {
+        guard let root = layer else { return }
+
+        trackBg.cornerRadius = trackHeight * 0.5
+        trackBg.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        trackBg.borderWidth = 0.5
+        trackBg.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        root.addSublayer(trackBg)
+
+        trackFill.cornerRadius = trackHeight * 0.5
+        trackFill.backgroundColor = activeTint.cgColor
+        root.addSublayer(trackFill)
+
+        thumbLayer.cornerCurve = .continuous
+        thumbLayer.shadowColor = NSColor.black.cgColor
+        root.addSublayer(thumbLayer)
+
+        thumbGlass.cornerCurve = .continuous
+        thumbGlass.masksToBounds = true
+        thumbGlass.startPoint = CGPoint(x: 0.5, y: 1.0)
+        thumbGlass.endPoint = CGPoint(x: 0.5, y: 0.0)
+        thumbLayer.addSublayer(thumbGlass)
+
+        thumbTopSpecular.startPoint = CGPoint(x: 0.5, y: 1.0)
+        thumbTopSpecular.endPoint = CGPoint(x: 0.5, y: 0.0)
+        thumbTopSpecular.colors = [
+            NSColor.white.withAlphaComponent(0.75).cgColor,
+            NSColor.clear.cgColor
+        ]
+        thumbGlass.addSublayer(thumbTopSpecular)
+    }
+
+    override func layout() {
+        super.layout()
+        updateLayout(animated: false)
+    }
+
+    private func updateLayout(animated: Bool) {
+        let halfRest = restThumbSize.width * 0.5
+        let usableW = max(1, bounds.width - restThumbSize.width)
+        let centerX = halfRest + usableW * fraction
+        let trackY = (bounds.height - trackHeight) * 0.5
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated)
+        CATransaction.setAnimationDuration(animated ? 0.16 : 0.0)
+
+        trackBg.frame = CGRect(x: 0, y: trackY, width: bounds.width, height: trackHeight)
+        trackFill.frame = CGRect(x: 0, y: trackY, width: max(trackHeight, centerX), height: trackHeight)
+        trackFill.backgroundColor = activeTint.cgColor
+
+        let size = isPressed ? lensThumbSize : restThumbSize
+        let tf = CGRect(
+            x: centerX - size.width * 0.5,
+            y: (bounds.height - size.height) * 0.5,
+            width: size.width,
+            height: size.height
+        )
+        thumbLayer.frame = tf
+        thumbLayer.cornerRadius = tf.height * 0.5
+        thumbGlass.frame = CGRect(origin: .zero, size: tf.size)
+        thumbGlass.cornerRadius = tf.height * 0.5
+
+        if isPressed {
+            thumbLayer.backgroundColor = NSColor.clear.cgColor
+            thumbLayer.borderWidth = 1.15
+            thumbLayer.borderColor = NSColor.white.withAlphaComponent(0.86).cgColor
+            thumbLayer.shadowOffset = CGSize(width: 0, height: -2.0)
+            thumbLayer.shadowRadius = 6.0
+            thumbLayer.shadowOpacity = 0.34
+            thumbGlass.colors = [
+                NSColor.white.withAlphaComponent(0.28).cgColor,
+                NSColor.white.withAlphaComponent(0.08).cgColor,
+                NSColor.white.withAlphaComponent(0.20).cgColor
+            ]
+            thumbTopSpecular.isHidden = false
+            thumbTopSpecular.frame = CGRect(x: 2.5, y: tf.height * 0.52, width: tf.width - 5.0, height: tf.height * 0.40)
+            thumbTopSpecular.cornerRadius = thumbTopSpecular.bounds.height * 0.5
+        } else {
+            thumbLayer.backgroundColor = NSColor.white.cgColor
+            thumbLayer.borderWidth = 0.4
+            thumbLayer.borderColor = NSColor.white.withAlphaComponent(0.95).cgColor
+            thumbLayer.shadowOffset = CGSize(width: 0, height: -1.4)
+            thumbLayer.shadowRadius = 2.8
+            thumbLayer.shadowOpacity = 0.28
+            thumbGlass.colors = [
+                NSColor.white.cgColor,
+                NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor
+            ]
+            thumbTopSpecular.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    private func updateValue(from event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        let halfRest = restThumbSize.width * 0.5
+        let usableW = max(1, bounds.width - restThumbSize.width)
+        let f = min(1.0, max(0.0, (pt.x - halfRest) / usableW))
+        let next = minValue + Double(f) * (maxValue - minValue)
+        if abs(next - value) > 0.0001 {
+            value = next
+            onValueChanged?(value)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        updateValue(from: event)
+        updateLayout(animated: true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isPressed else { return }
+        updateValue(from: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        isPressed = false
+        updateLayout(animated: true)
+    }
+}
+
+final class GreyboardSettingsPopupView: NSView {
+    let scanAnimToggle: GreyboardLiquidGlassToggle
+    let stayToggle: GreyboardLiquidGlassToggle
+
+    init(
+        frame: NSRect,
+        scanAnimOn: Bool,
+        stayOn: Bool,
+        onScanAnimChanged: @escaping (Bool) -> Void,
+        onStayChanged: @escaping (Bool) -> Void
+    ) {
+        self.scanAnimToggle = GreyboardLiquidGlassToggle(isOn: scanAnimOn)
+        self.stayToggle = GreyboardLiquidGlassToggle(isOn: stayOn)
+        super.init(frame: frame)
+
+        wantsLayer = true
+        layer?.cornerRadius = 15
+        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = false
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.44
+        layer?.shadowRadius = 16
+        layer?.shadowOffset = CGSize(width: 0, height: -6)
+
+        // Frosted glass backdrop clipped to continuous squircle corners
+        let clip = NSView(frame: bounds)
+        clip.autoresizingMask = [.width, .height]
+        clip.wantsLayer = true
+        clip.layer?.cornerRadius = 15
+        clip.layer?.cornerCurve = .continuous
+        clip.layer?.masksToBounds = true
+        clip.layer?.borderWidth = 0.85
+        clip.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+        addSubview(clip)
+
+        let vfx = NSVisualEffectView(frame: bounds)
+        vfx.autoresizingMask = [.width, .height]
+        vfx.material = .hudWindow
+        vfx.blendingMode = .withinWindow
+        vfx.state = .active
+        vfx.appearance = NSAppearance(named: .darkAqua)
+        clip.addSubview(vfx)
+
+        // True translucent neutral carbon-glass veil (lets clipboard content softly refract behind it)
+        let tint = NSView(frame: bounds)
+        tint.autoresizingMask = [.width, .height]
+        tint.wantsLayer = true
+        tint.layer?.backgroundColor = NSColor(calibratedWhite: 0.10, alpha: 0.44).cgColor
+
+        let topRimSheen = CAGradientLayer()
+        topRimSheen.frame = bounds
+        topRimSheen.colors = [
+            NSColor.white.withAlphaComponent(0.14).cgColor,
+            NSColor.white.withAlphaComponent(0.02).cgColor,
+            NSColor.clear.cgColor
+        ]
+        topRimSheen.locations = [0.0, 0.18, 0.55]
+        topRimSheen.startPoint = CGPoint(x: 0.5, y: 1.0)
+        topRimSheen.endPoint = CGPoint(x: 0.5, y: 0.0)
+        tint.layer?.addSublayer(topRimSheen)
+        clip.addSubview(tint)
+
+        // Interactive content layer sits unclipped so pressed Liquid Glass lenses can swell past track bounds
+        let contentHost = NSView(frame: bounds)
+        contentHost.autoresizingMask = [.width, .height]
+        contentHost.wantsLayer = true
+        contentHost.layer?.masksToBounds = false
+        addSubview(contentHost)
+
+        let header = NSTextField(labelWithString: "Settings")
+        header.frame = NSRect(x: 14, y: bounds.height - 25, width: bounds.width - 28, height: 15)
+        header.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        header.textColor = NSColor.white.withAlphaComponent(0.72)
+        contentHost.addSubview(header)
+
+        let topDiv = NSView(frame: NSRect(x: 14, y: bounds.height - 32, width: bounds.width - 28, height: 0.6))
+        topDiv.wantsLayer = true
+        topDiv.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        contentHost.addSubview(topDiv)
+
+        // Row 1: Scan Animation
+        addRow(
+            in: contentHost,
+            y: bounds.height - 74,
+            title: "Scan Animation",
+            subtitle: "Thin static rim when off",
+            toggle: scanAnimToggle
+        )
+        scanAnimToggle.onToggle = onScanAnimChanged
+
+        let midDiv = NSView(frame: NSRect(x: 14, y: bounds.height - 80, width: bounds.width - 28, height: 0.6))
+        midDiv.wantsLayer = true
+        midDiv.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.09).cgColor
+        contentHost.addSubview(midDiv)
+
+        // Row 2: Stay Open
+        addRow(
+            in: contentHost,
+            y: 10,
+            title: "Stay Open",
+            subtitle: "Or press Caps Lock",
+            toggle: stayToggle
+        )
+        stayToggle.onToggle = onStayChanged
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func addRow(
+        in host: NSView,
+        y: CGFloat,
+        title: String,
+        subtitle: String,
+        toggle: GreyboardLiquidGlassToggle
+    ) {
+        let titleField = NSTextField(labelWithString: title)
+        titleField.frame = NSRect(x: 14, y: y + 17, width: host.bounds.width - 80, height: 16)
+        titleField.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        titleField.textColor = NSColor.white.withAlphaComponent(0.95)
+        host.addSubview(titleField)
+
+        let subField = NSTextField(labelWithString: subtitle)
+        subField.frame = NSRect(x: 14, y: y + 3, width: host.bounds.width - 80, height: 13)
+        subField.font = NSFont.systemFont(ofSize: 9.5, weight: .regular)
+        subField.textColor = NSColor.white.withAlphaComponent(0.52)
+        host.addSubview(subField)
+
+        toggle.frame = NSRect(x: host.bounds.width - 62, y: y + 7, width: 48, height: 21)
+        host.addSubview(toggle)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        // Consume clicks inside popup so table rows behind it never trigger
+    }
+}
+
+extension GreyboardAppDelegate {
+    private static let greyboardScanAnimationKey = "greyboardScanAnimationEnabled"
+    private static var greyboardBrowserBadgeCache: [String: NSImage] = [:]
+
+    func greyboardScanAnimationEnabled() -> Bool {
+        if UserDefaults.standard.object(forKey: Self.greyboardScanAnimationKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: Self.greyboardScanAnimationKey)
+    }
+
+    private func greyboardSetScanAnimationEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Self.greyboardScanAnimationKey)
+        print("[Greyboard] Scan animation set to: \(enabled ? "ON" : "OFF (thin static rim)")")
+    }
+
+    func greyboardMakeSettingsGearImage(stayActive: Bool) -> NSImage {
+        let size = NSSize(width: 22, height: 22)
+        let img = NSImage(size: size, flipped: false) { rect in
+            let cx = rect.midX
+            let cy = rect.midY
+
+            // Outer gear stays consistent; only the center hub dot toggles for Stay
+            let cfg = NSImage.SymbolConfiguration(pointSize: 16.0, weight: .medium)
+            if let gear = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")?
+                .withSymbolConfiguration(cfg) {
+                let tinted = NSImage(size: gear.size, flipped: false) { gRect in
+                    gear.draw(in: gRect)
+                    NSColor.white.withAlphaComponent(0.78).setFill()
+                    gRect.fill(using: .sourceAtop)
+                    return true
+                }
+                let drawRect = NSRect(
+                    x: cx - gear.size.width * 0.5,
+                    y: cy - gear.size.height * 0.5,
+                    width: gear.size.width,
+                    height: gear.size.height
+                )
+                tinted.draw(in: drawRect)
+            }
+
+            // Center Stay indicator light inside the gear hub
+            if stayActive {
+                let haloR: CGFloat = 4.3
+                let haloRect = NSRect(x: cx - haloR, y: cy - haloR, width: haloR * 2, height: haloR * 2)
+                NSColor.white.withAlphaComponent(0.36).setFill()
+                NSBezierPath(ovalIn: haloRect).fill()
+
+                let coreR: CGFloat = 2.6
+                let coreRect = NSRect(x: cx - coreR, y: cy - coreR, width: coreR * 2, height: coreR * 2)
+                NSColor.white.setFill()
+                NSBezierPath(ovalIn: coreRect).fill()
+            } else {
+                let dotR: CGFloat = 2.0
+                let dotRect = NSRect(x: cx - dotR, y: cy - dotR, width: dotR * 2, height: dotR * 2)
+                NSColor.white.withAlphaComponent(0.18).setFill()
+                NSBezierPath(ovalIn: dotRect).fill()
+            }
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
+
+    @objc func greyboardToggleSettingsPopup(_ sender: NSButton) {
+        if greyboardSettingsPopupView != nil {
+            greyboardCloseSettingsPopup()
+            return
+        }
+        greyboardCloseBundleDropdown()
+        guard let host = sender.superview else { return }
+
+        let popupW: CGFloat = 248
+        let popupH: CGFloat = 126
+        let x = max(10, min(host.bounds.width - popupW - 10, sender.frame.maxX - popupW))
+        let y = max(10, sender.frame.minY - popupH - 6)
+
+        let popup = GreyboardSettingsPopupView(
+            frame: NSRect(x: x, y: y, width: popupW, height: popupH),
+            scanAnimOn: greyboardScanAnimationEnabled(),
+            stayOn: greyboardIsStayActive(),
+            onScanAnimChanged: { [weak self] isOn in
+                self?.greyboardSetScanAnimationEnabled(isOn)
+            },
+            onStayChanged: { [weak self] isOn in
+                guard let self = self else { return }
+                Self.greyboardStayPinned = isOn
+                self.greyboardSyncStayButton()
+            }
+        )
+        popup.alphaValue = 0.0
+        host.addSubview(popup)
+        greyboardSettingsPopupView = popup
+        greyboardSettingsStayToggleRef = popup.stayToggle
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            popup.animator().alphaValue = 1.0
+        }
+
+        greyboardSettingsClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self = self, let pop = self.greyboardSettingsPopupView else { return event }
+            if event.window === pop.window {
+                let ptInPop = pop.convert(event.locationInWindow, from: nil)
+                if pop.bounds.contains(ptInPop) {
+                    return event
+                }
+                if let btn = self.greyboardStayButtonRef {
+                    let ptInBtn = btn.convert(event.locationInWindow, from: nil)
+                    if btn.bounds.contains(ptInBtn) {
+                        return event
+                    }
+                }
+            }
+            self.greyboardCloseSettingsPopup()
+            return event
+        }
+
+        greyboardSettingsKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53, self?.greyboardSettingsPopupView != nil {
+                self?.greyboardCloseSettingsPopup()
+                return nil
+            }
+            return event
+        }
+    }
+
+    func greyboardCloseSettingsPopup() {
+        if let mon = greyboardSettingsClickMonitor {
+            NSEvent.removeMonitor(mon)
+            greyboardSettingsClickMonitor = nil
+        }
+        if let kmon = greyboardSettingsKeyMonitor {
+            NSEvent.removeMonitor(kmon)
+            greyboardSettingsKeyMonitor = nil
+        }
+        greyboardSettingsStayToggleRef = nil
+        greyboardSettingsPopupView?.removeFromSuperview()
+        greyboardSettingsPopupView = nil
+    }
+
+    func greyboardCurrentLinkBrowserBadge(for url: URL) -> (image: NSImage, name: String) {
+        let resolvedAppURL: URL? = {
+            if let prefID = greyboardPreferredBrowserBundleID(),
+               let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: prefID) {
+                return appURL
+            }
+            return NSWorkspace.shared.urlForApplication(toOpen: url)
+        }()
+
+        let bundle = resolvedAppURL.flatMap { Bundle(url: $0) }
+        let bundleID = (bundle?.bundleIdentifier ?? "default").lowercased()
+        let displayName =
+            (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? resolvedAppURL?.deletingPathExtension().lastPathComponent
+            ?? "Browser"
+
+        if let cached = Self.greyboardBrowserBadgeCache[bundleID] {
+            return (cached, displayName)
+        }
+
+        let img = greyboardRenderBrowserSilhouette(bundleID: bundleID, name: displayName, appURL: resolvedAppURL)
+        Self.greyboardBrowserBadgeCache[bundleID] = img
+        return (img, displayName)
+    }
+
+    private func greyboardRenderBrowserSilhouette(bundleID: String, name: String, appURL: URL?) -> NSImage {
+        let key = (bundleID + " " + name).lowercased()
+        let tint = NSColor(calibratedWhite: 0.46, alpha: 0.92)
+        let size = NSSize(width: 13, height: 13)
+
+        let drawCustomVector: ((NSRect) -> Bool)? = {
+            if key.contains("safari") {
+                return { r in
+                    let c = NSPoint(x: r.midX, y: r.midY)
+                    let ring = NSBezierPath(ovalIn: r.insetBy(dx: 1.0, dy: 1.0))
+                    ring.lineWidth = 1.25
+                    tint.setStroke()
+                    ring.stroke()
+
+                    // Compass diamond needle
+                    let needle = NSBezierPath()
+                    needle.move(to: NSPoint(x: c.x + 3.2, y: c.y + 3.2))
+                    needle.line(to: NSPoint(x: c.x - 1.0, y: c.y + 1.0))
+                    needle.line(to: NSPoint(x: c.x - 3.2, y: c.y - 3.2))
+                    needle.line(to: NSPoint(x: c.x + 1.0, y: c.y - 1.0))
+                    needle.close()
+                    tint.setFill()
+                    needle.fill()
+                    return true
+                }
+            }
+            if key.contains("chrome") || key.contains("chromium") {
+                return { r in
+                    let c = NSPoint(x: r.midX, y: r.midY)
+                    tint.setStroke()
+                    tint.setFill()
+                    let outer = NSBezierPath(ovalIn: r.insetBy(dx: 1.0, dy: 1.0))
+                    outer.lineWidth = 1.2
+                    outer.stroke()
+                    let hub = NSBezierPath(ovalIn: NSRect(x: c.x - 2.0, y: c.y - 2.0, width: 4.0, height: 4.0))
+                    hub.fill()
+                    // 3 Chrome tangent spokes
+                    for deg in [0.0, 120.0, 240.0] {
+                        let rad = deg * .pi / 180.0
+                        let p1 = NSPoint(x: c.x + cos(rad + 0.55) * 2.1, y: c.y + sin(rad + 0.55) * 2.1)
+                        let p2 = NSPoint(x: c.x + cos(rad) * 5.2, y: c.y + sin(rad) * 5.2)
+                        let line = NSBezierPath()
+                        line.move(to: p1)
+                        line.line(to: p2)
+                        line.lineWidth = 1.15
+                        line.stroke()
+                    }
+                    return true
+                }
+            }
+            if key.contains("brave") {
+                return { r in
+                    // Angular Brave shield silhouette
+                    let shield = NSBezierPath()
+                    shield.move(to: NSPoint(x: r.midX, y: r.minY + 1.0))
+                    shield.line(to: NSPoint(x: r.minX + 1.8, y: r.minY + 4.4))
+                    shield.line(to: NSPoint(x: r.minX + 1.4, y: r.maxY - 2.8))
+                    shield.line(to: NSPoint(x: r.minX + 3.6, y: r.maxY - 1.0))
+                    shield.line(to: NSPoint(x: r.maxX - 3.6, y: r.maxY - 1.0))
+                    shield.line(to: NSPoint(x: r.maxX - 1.4, y: r.maxY - 2.8))
+                    shield.line(to: NSPoint(x: r.maxX - 1.8, y: r.minY + 4.4))
+                    shield.close()
+                    tint.setFill()
+                    shield.fill()
+                    // Inner brow cutout
+                    NSGraphicsContext.current?.compositingOperation = .destinationOut
+                    let brow = NSBezierPath()
+                    brow.move(to: NSPoint(x: r.minX + 3.6, y: r.maxY - 4.2))
+                    brow.line(to: NSPoint(x: r.midX, y: r.midY - 0.8))
+                    brow.line(to: NSPoint(x: r.maxX - 3.6, y: r.maxY - 4.2))
+                    brow.lineWidth = 1.25
+                    brow.stroke()
+                    return true
+                }
+            }
+            if key.contains("arc") || key.contains("thebrowsercompany") {
+                return { r in
+                    tint.setStroke()
+                    let arch = NSBezierPath()
+                    arch.move(to: NSPoint(x: r.minX + 2.2, y: r.minY + 1.4))
+                    arch.line(to: NSPoint(x: r.midX, y: r.maxY - 1.2))
+                    arch.line(to: NSPoint(x: r.maxX - 2.2, y: r.minY + 1.4))
+                    arch.lineWidth = 1.6
+                    arch.lineCapStyle = .round
+                    arch.lineJoinStyle = .round
+                    arch.stroke()
+                    let inner = NSBezierPath()
+                    inner.move(to: NSPoint(x: r.minX + 3.8, y: r.minY + 4.3))
+                    inner.curve(
+                        to: NSPoint(x: r.maxX - 3.8, y: r.minY + 4.3),
+                        controlPoint1: NSPoint(x: r.midX - 1.2, y: r.midY + 0.8),
+                        controlPoint2: NSPoint(x: r.midX + 1.2, y: r.midY + 0.8)
+                    )
+                    inner.lineWidth = 1.25
+                    inner.stroke()
+                    return true
+                }
+            }
+            if key.contains("firefox") || key.contains("mozilla") {
+                return { r in
+                    let c = NSPoint(x: r.midX, y: r.midY)
+                    tint.setStroke()
+                    tint.setFill()
+                    let swoop = NSBezierPath()
+                    swoop.appendArc(withCenter: c, radius: 4.8, startAngle: 55, endAngle: 350, clockwise: false)
+                    swoop.lineWidth = 1.85
+                    swoop.lineCapStyle = .round
+                    swoop.stroke()
+                    let orb = NSBezierPath(ovalIn: NSRect(x: c.x - 1.9, y: c.y - 1.9, width: 3.8, height: 3.8))
+                    orb.fill()
+                    return true
+                }
+            }
+            if key.contains("edgemac") || key.contains("microsoft.edge") || key.contains(" edge") {
+                return { r in
+                    let c = NSPoint(x: r.midX, y: r.midY)
+                    tint.setStroke()
+                    let swirl = NSBezierPath()
+                    swirl.appendArc(withCenter: c, radius: 4.7, startAngle: 15, endAngle: 295, clockwise: false)
+                    swirl.lineWidth = 1.9
+                    swirl.lineCapStyle = .round
+                    swirl.stroke()
+                    let bar = NSBezierPath()
+                    bar.move(to: NSPoint(x: c.x - 0.5, y: c.y + 0.4))
+                    bar.line(to: NSPoint(x: r.maxX - 1.6, y: c.y + 0.4))
+                    bar.lineWidth = 1.6
+                    bar.lineCapStyle = .round
+                    bar.stroke()
+                    return true
+                }
+            }
+            if key.contains("opera") {
+                return { r in
+                    tint.setStroke()
+                    let oval = NSBezierPath(ovalIn: NSRect(x: r.minX + 2.1, y: r.minY + 1.1, width: r.width - 4.2, height: r.height - 2.2))
+                    oval.lineWidth = 2.0
+                    oval.stroke()
+                    return true
+                }
+            }
+            if key.contains("vivaldi") {
+                return { r in
+                    tint.setStroke()
+                    let v = NSBezierPath()
+                    v.move(to: NSPoint(x: r.minX + 2.2, y: r.maxY - 2.0))
+                    v.line(to: NSPoint(x: r.midX, y: r.minY + 1.6))
+                    v.line(to: NSPoint(x: r.maxX - 2.2, y: r.maxY - 2.0))
+                    v.lineWidth = 1.8
+                    v.lineCapStyle = .round
+                    v.lineJoinStyle = .round
+                    v.stroke()
+                    return true
+                }
+            }
+            if key.contains("orion") || key.contains("zen") {
+                return { r in
+                    let c = NSPoint(x: r.midX, y: r.midY)
+                    tint.setStroke()
+                    tint.setFill()
+                    let outer = NSBezierPath(ovalIn: r.insetBy(dx: 1.1, dy: 1.1))
+                    outer.lineWidth = 1.25
+                    outer.stroke()
+                    let inner = NSBezierPath(ovalIn: NSRect(x: c.x - 2.3, y: c.y - 2.3, width: 4.6, height: 4.6))
+                    inner.lineWidth = 1.1
+                    inner.stroke()
+                    return true
+                }
+            }
+            return nil
+        }()
+
+        if let drawFn = drawCustomVector {
+            let img = NSImage(size: size, flipped: false, drawingHandler: drawFn)
+            img.isTemplate = false
+            return img
+        }
+
+        // Monochrome dark-grey silhouette fallback for any other macOS browser
+        if let appURL,
+           let rawIcon = NSWorkspace.shared.icon(forFile: appURL.path).copy() as? NSImage {
+            let out = NSImage(size: size, flipped: false) { r in
+                rawIcon.draw(in: r)
+                tint.setFill()
+                r.fill(using: .sourceAtop)
+                return true
+            }
+            out.isTemplate = false
+            return out
+        }
+
+        let cfg = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
+        let fallback = NSImage(systemSymbolName: "globe", accessibilityDescription: name)?
+            .withSymbolConfiguration(cfg) ?? NSImage(size: size)
+        let tinted = NSImage(size: size, flipped: false) { r in
+            fallback.draw(in: r)
+            tint.setFill()
+            r.fill(using: .sourceAtop)
+            return true
+        }
+        tinted.isTemplate = false
+        return tinted
+    }
+}

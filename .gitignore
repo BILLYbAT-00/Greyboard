@@ -1,12 +1,19 @@
 # App bundles, disk images, and debug symbols
 *.app/
+*.app.previous-*/
 *.dmg
 *.dSYM/
 releases/
 build/
 
-# Pre-patch backups
+# Pre-patch backups, personal snapshots, and internal scratch notes
 *_before-*.swift
+*.bak
+data-backup-*/
+patches/
+GREYBOARD-MASTER-NOTES.md
+GREYBOARD-PROJECT-STATE.md
+AUTO-VERSION.md
 
 # Python / macOS clutter
 __pycache__/

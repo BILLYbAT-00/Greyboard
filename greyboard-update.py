@@ -19,7 +19,10 @@ CERT_NAME = "Greyboard Local"
 BUNDLE_ID = "local.greyboard.app"
 STATUS_FILE = Path("/tmp/greyboard-hotkey-status.txt")
 FRAMEWORKS = ["Cocoa", "CoreGraphics", "CryptoKit",
-              "QuickLookThumbnailing", "QuickLookUI", "Carbon"]
+              "QuickLookThumbnailing", "QuickLookUI", "Metal",
+              "LocalAuthentication", "ImageIO"]
+HELPER_FRAMEWORKS = ["Cocoa", "CoreGraphics", "CoreImage", "Metal",
+                     "ImageIO", "ScreenCaptureKit", "Vision", "VisionKit"]
 
 
 def die(msg, code=1):
@@ -27,16 +30,31 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+def resolve_sdk_path():
+    try:
+        out = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+        if out and Path(out).exists():
+            return out
+    except Exception:
+        pass
+    fallback = "/Library/Developer/CommandLineTools/SDKs/MacOSX15.5.sdk"
+    if Path(fallback).exists():
+        return fallback
+    die("macOS SDK not found. Install Xcode Command Line Tools (xcode-select --install).")
+
+
 def find_identity():
-    out = subprocess.run(["security", "find-identity", "-p", "codesigning"],
-                         capture_output=True, text=True).stdout
+    override = os.environ.get("GREYBOARD_SIGN_IDENTITY", "").strip()
+    if override:
+        return override
+    out = subprocess.run(
+        ["security", "find-identity", "-p", "codesigning"],
+        capture_output=True, text=True
+    ).stdout
     m = re.search(r'([0-9A-F]{40})\s+"%s"' % re.escape(CERT_NAME), out)
-    return m.group(1) if m else None
-
-
-AGENT_LABEL = "local.greyboard.app"
-AGENT_PLIST = Path.home() / "Library/LaunchAgents" / (AGENT_LABEL + ".plist")
-
+    if m:
+        return m.group(1)
+    return "-"
 
 def _agent_domain():
     import os
@@ -111,31 +129,80 @@ def launch_and_report():
         print("tell me and paste this output.")
 
 
+def read_auto_version():
+    state_f = PROJECT / ".version-state.json"
+    if state_f.exists():
+        try:
+            return json.loads(state_f.read_text()).get("version", "1.2.0")
+        except Exception:
+            pass
+    return "1.2.0"
+
+
 def build_app(candidate, app_dir, version, identity):
     macos = app_dir / "Contents" / "MacOS"
     macos.mkdir(parents=True)
+    short_ver = read_auto_version()
     plist = {
         "CFBundleName": "Greyboard",
         "CFBundleDisplayName": "Greyboard",
         "CFBundleIdentifier": BUNDLE_ID,
         "CFBundleExecutable": "Greyboard",
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": "0.7",
+        "CFBundleShortVersionString": short_ver,
         "CFBundleVersion": str(version),
         "LSMinimumSystemVersion": "15.0",
         "NSPrincipalClass": "NSApplication",
         "NSHighResolutionCapable": True,
     }
+    icon_src = PROJECT / "Greyboard.icns"
+    if icon_src.exists():
+        resources = app_dir / "Contents" / "Resources"
+        resources.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(icon_src, resources / "Greyboard.icns")
+        plist["CFBundleIconFile"] = "Greyboard"
     with open(app_dir / "Contents" / "Info.plist", "wb") as f:
         plistlib.dump(plist, f)
-    cmd = ["swiftc", str(candidate), "-o", str(macos / "Greyboard"),
-           "-target", "arm64-apple-macosx15.0"]
+    sources = [str(candidate)]
+    typecase_mod = PROJECT / "GreyboardTypecaseModule.swift"
+    if typecase_mod.exists():
+        sources.append(str(typecase_mod))
+    sources_dir = PROJECT / "Sources"
+    if sources_dir.exists():
+        for extra in sorted(sources_dir.glob("*.swift")):
+            sources.append(str(extra))
+    cmd = ["swiftc", *sources, "-O", "-parse-as-library", "-o", str(macos / "Greyboard"),
+           "-target", "arm64-apple-macosx15.0",
+           "-sdk", resolve_sdk_path()]
     for fw in FRAMEWORKS:
         cmd += ["-framework", fw]
     print("Compiling ...")
     if subprocess.run(cmd).returncode != 0:
         die("BUILD FAILED. Nothing was changed.")
-    print("Signing with", CERT_NAME, "...")
+    bin_path = macos / "Greyboard"
+    RELEASES.mkdir(exist_ok=True)
+    dsym_out = RELEASES / f"Greyboard-r{version}-v{short_ver}.app.dSYM"
+    if dsym_out.exists():
+        shutil.rmtree(dsym_out, ignore_errors=True)
+    if subprocess.run(["dsymutil", str(bin_path), "-o", str(dsym_out)]).returncode != 0:
+        die("DSYMUTIL FAILED. Nothing was changed.")
+    if subprocess.run(["strip", str(bin_path)]).returncode != 0:
+        die("STRIP FAILED. Nothing was changed.")
+    helper_dir = PROJECT / "HelperSources"
+    if helper_dir.exists():
+        helper_sources = [str(p) for p in sorted(helper_dir.glob("*.swift"))]
+        if helper_sources:
+            helper_bin = macos / "GreyboardScreenScanHelper"
+            hcmd = ["swiftc", *helper_sources, "-O", "-parse-as-library", "-o", str(helper_bin),
+                    "-target", "arm64-apple-macosx15.0",
+                    "-sdk", resolve_sdk_path()]
+            for fw in HELPER_FRAMEWORKS:
+                hcmd += ["-framework", fw]
+            print("Compiling ScreenScan helper ...")
+            if subprocess.run(hcmd).returncode != 0:
+                die("HELPER BUILD FAILED. Nothing was changed.")
+            subprocess.run(["strip", str(helper_bin)])
+    print("Signing with", "ad-hoc (-)" if identity == "-" else CERT_NAME, "...")
     if subprocess.run(["codesign", "--force", "--deep", "--sign", identity,
                        str(app_dir)]).returncode != 0:
         die("SIGNING FAILED. Nothing was changed.")
@@ -147,6 +214,39 @@ def build_app(candidate, app_dir, version, identity):
     if "DarwinFoundation3" in libs:
         die("This build needs libswift_DarwinFoundation3, which macOS 15 does "
             "not have, so it would crash at launch. Nothing was changed.")
+
+
+def backup_greyboard_user_data(keep_last=15):
+    import time
+    app_sup = Path.home() / "Library" / "Application Support" / "Greyboard"
+    if not app_sup.exists():
+        return
+    backups_root = app_sup / "Backups"
+    backups_root.mkdir(parents=True, exist_ok=True)
+    dest = backups_root / f"pre-update-{time.strftime('%Y%m%d-%H%M%S')}"
+    dest.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for name in [
+        "clipboard-history.json",
+        "pinned-ids-v1.json",
+        "clipboard-bin.json",
+        "cleared-screenshot-keys-v1.json",
+        "typecase-stats-v1.json",
+        "bundles-backup.json",
+    ]:
+        p = app_sup / name
+        if p.is_file():
+            shutil.copy2(p, dest / name)
+            copied += 1
+    b_src = app_sup / "Clipboard" / "bundles.json"
+    if b_src.is_file():
+        shutil.copy2(b_src, dest / "Clipboard-bundles.json")
+        copied += 1
+    if copied:
+        print(f"Data backup saved ({copied} files) -> {dest}")
+    olds = sorted(p for p in backups_root.glob("pre-update-*") if p.is_dir())
+    for stale in olds[:-keep_last]:
+        shutil.rmtree(stale, ignore_errors=True)
 
 
 def read_metas():
@@ -165,6 +265,7 @@ def apply_update(spec_path):
         die(f"patch file not found: {spec_path}")
     if not SRC.exists():
         die("GreyboardInteraction.swift not found. Run this from the project folder.")
+    backup_greyboard_user_data()
     identity = find_identity()
     if not identity:
         die(f"signing identity '{CERT_NAME}' not found in your keychain.")
@@ -216,6 +317,10 @@ def apply_update(spec_path):
         rel.mkdir()
         shutil.copy2(SRC, rel / "before-source.swift")
         shutil.copy2(SRC, root_checkpoint)
+        mod_src = PROJECT / "GreyboardTypecaseModule.swift"
+        if mod_src.exists():
+            shutil.copy2(mod_src, rel / "before-module.swift")
+            shutil.copy2(mod_src, PROJECT / f"GreyboardTypecaseModule_before-{name}-{stamp}.swift")
         shutil.copy2(spec_path, rel / "patch.py")
         print(f"Source checkpoint: {root_checkpoint.name}")
 
@@ -281,6 +386,12 @@ def rollback():
         shutil.move(str(rel / "before-app" / "Greyboard.app"), str(INSTALLED))
     shutil.copy2(SRC, rel / "source-at-rollback.swift")
     shutil.copy2(rel / "before-source.swift", SRC)
+    mod_src = PROJECT / "GreyboardTypecaseModule.swift"
+    before_mod = rel / "before-module.swift"
+    if before_mod.exists():
+        if mod_src.exists():
+            shutil.copy2(mod_src, rel / "module-at-rollback.swift")
+        shutil.copy2(before_mod, mod_src)
     meta["rolled_back"] = True
     (rel / "meta.json").write_text(json.dumps(meta, indent=2))
     print("Rolled back: previous app and source restored.")
@@ -298,11 +409,90 @@ def list_releases():
         print(f"{m['version']:>3}  {d.name}{flag}")
 
 
+def sync_current_source(note="Direct source sync"):
+    if not SRC.exists():
+        die("GreyboardInteraction.swift not found. Run this from the project folder.")
+    backup_greyboard_user_data()
+    identity = find_identity()
+    if not identity:
+        die(f"signing identity '{CERT_NAME}' not found in your keychain.")
+    if (PROJECT / "auto_version.py").exists():
+        subprocess.run(["python3", "auto_version.py", "--force", "--note", note], check=False)
+
+    RELEASES.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    rel = RELEASES / f"{stamp}-sync"
+    root_checkpoint = PROJECT / f"GreyboardInteraction_before-sync-{stamp}.swift"
+    version = len(read_metas()) + 1
+
+    work = Path(tempfile.mkdtemp(prefix="work-", dir=str(RELEASES)))
+    try:
+        candidate = work / "candidate.swift"
+        shutil.copy2(SRC, candidate)
+        new_app = work / "Greyboard.app"
+        build_app(candidate, new_app, version, identity)
+
+        rel.mkdir()
+        shutil.copy2(SRC, rel / "before-source.swift")
+        shutil.copy2(SRC, root_checkpoint)
+        mod_src = PROJECT / "GreyboardTypecaseModule.swift"
+        if mod_src.exists():
+            shutil.copy2(mod_src, rel / "before-module.swift")
+            shutil.copy2(mod_src, PROJECT / f"GreyboardTypecaseModule_before-sync-{stamp}.swift")
+        print(f"Source checkpoint: {root_checkpoint.name}")
+
+        stop_app()
+        INSTALL_DIR.mkdir(exist_ok=True)
+        before_app = False
+        if INSTALLED.exists():
+            (rel / "before-app").mkdir()
+            shutil.move(str(INSTALLED), str(rel / "before-app" / "Greyboard.app"))
+            before_app = True
+        try:
+            shutil.copytree(new_app, INSTALLED, symlinks=True)
+            if subprocess.run(["codesign", "--verify", "--deep", "--strict",
+                               str(INSTALLED)]).returncode != 0:
+                raise RuntimeError("installed copy failed signature check")
+        except Exception as e:
+            print("INSTALL FAILED:", e)
+            if INSTALLED.exists():
+                shutil.rmtree(INSTALLED, ignore_errors=True)
+            if before_app:
+                shutil.move(str(rel / "before-app" / "Greyboard.app"), str(INSTALLED))
+            sys.exit(1)
+
+        shutil.copy2(SRC, rel / "after-source.swift")
+        (rel / "meta.json").write_text(json.dumps({
+            "name": "sync", "stamp": stamp, "version": version,
+            "before_app": before_app, "rolled_back": False}, indent=2))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    print()
+    print(f"UPDATE INSTALLED TO {INSTALLED} (v{read_auto_version()}, release {version})")
+    print("To undo this update:  python3 greyboard-update.py --rollback")
+    print()
+    launch_and_report()
+    time.sleep(2)
+    if subprocess.run(["pgrep", "-x", "Greyboard"],
+                      capture_output=True).returncode != 0:
+        print()
+        print("NEW VERSION IS NOT RUNNING (it stopped right after launch).")
+        print("Rolling back automatically to the previous working version ...")
+        print()
+        rollback()
+        print()
+        print("The update was undone. Send me the newest file in")
+        print("~/Library/Logs/DiagnosticReports that starts with Greyboard, or this output.")
+
+
 def main():
     if len(sys.argv) != 2:
-        die("usage: greyboard-update.py patches/NAME.py | --rollback | --list")
+        die("usage: greyboard-update.py patches/NAME.py | --sync | --rollback | --list")
     arg = sys.argv[1]
-    if arg == "--rollback":
+    if arg == "--sync":
+        sync_current_source()
+    elif arg == "--rollback":
         rollback()
     elif arg == "--list":
         list_releases()
