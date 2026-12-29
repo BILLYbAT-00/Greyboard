@@ -1,12 +1,9 @@
-# App bundles, disk images, and debug symbols
 *.app/
 *.app.previous-*/
 *.dmg
 *.dSYM/
 releases/
 build/
-
-# Pre-patch backups, personal snapshots, and internal scratch notes
 *_before-*.swift
 *.bak
 data-backup-*/
@@ -14,8 +11,12 @@ patches/
 GREYBOARD-MASTER-NOTES.md
 GREYBOARD-PROJECT-STATE.md
 AUTO-VERSION.md
-
-# Python / macOS clutter
+auto_version.py
+version-targets.json
+.version-state.json
+build-greyboard-app.py
+greyboard-update.py
+greyboard-agent.py
 __pycache__/
 *.pyc
 .DS_Store
