@@ -23,12 +23,12 @@ Native macOS clipboard manager, symbol palette, and screen capture utility writt
 - **Accessibility:** Required for global shortcuts (`⌘J`, `⌃⇧J`) and auto-pasting into the previous application. Without it, hotkeys and auto-paste do not operate.
 - **Screen Recording:** Required for `GreyboardScreenScanHelper` (`⌃⇧J`). Without it, screen capture and OCR cannot read display contents.
 
-## Build & Run
+## Build from Source (Optional)
 ```bash
 python3 build-greyboard-app.py
 ```
 
-Compiles `Greyboard` and `GreyboardScreenScanHelper`, bundles `~/Applications/Greyboard.app`, signs using `GREYBOARD_SIGN_IDENTITY` (if set), `Greyboard Local` (if present in Keychain), or ad-hoc (`-`), and launches the app.
+Optional source build for `Greyboard` and `GreyboardScreenScanHelper` into `~/Applications/Greyboard.app` (signs with `GREYBOARD_SIGN_IDENTITY`, `Greyboard Local`, or ad-hoc `-`, then launches).
 
 ## Repository Layout
 - `GreyboardInteraction.swift` — Core application, clipboard history, popover UI, settings, and helper launch logic.
