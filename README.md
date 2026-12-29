@@ -2,6 +2,9 @@
 
 Native macOS clipboard manager, symbol palette, and screen capture utility written in Swift (`AppKit`).
 
+## Download
+- [Greyboard 2.17.38 DMG (arm64)](https://github.com/BILLYbAT-00/RASGULLA-1.0/releases/tag/v2.17.38) — drag `Greyboard.app` to `Applications`.
+
 ## Functions
 - **Clipboard Popover (`⌘J`):** Stores clipboard history locally with search, pinning, bundle groups (including locked bundles), external drag-and-drop, and a 7-day bin with `⌘Z` restore.
 - **Multi-Select & Batch Paste:** Extend selection with `⇧` + Arrow keys or `⌘`-click; paste selected items sequentially via context menu or `⌃V`.
