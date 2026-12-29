@@ -29,4 +29,4 @@ Native macOS clipboard manager, symbol palette, and screen capture utility.
 - `Gemini`
 
 ## License
-MIT — see [LICENSE](LICENSE).
+GNU GPL v3 — see [LICENSE](LICENSE).
